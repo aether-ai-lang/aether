@@ -11,6 +11,7 @@ import random
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from aetherc.cli import analyze
@@ -290,6 +291,111 @@ class McpSandboxTests(unittest.TestCase):
         })
         check = json.loads(response["result"]["content"][0]["text"])
         self.assertEqual(check["status"], "ok")
+
+
+class CapabilitySandboxTests(unittest.TestCase):
+    """AE0400: static capability sandbox enforces aether.toml [permissions]."""
+
+    def _project(self, permissions_toml: str) -> pathlib.Path:
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="aether_caps_"))
+        (directory / "aether.toml").write_text(permissions_toml, newline="\n")
+        return directory
+
+    def _check(self, project: pathlib.Path, program_body: str, name: str = "test.ae"):
+        program = project / name
+        program.write_text(program_body, newline="\n")
+        result = run_cli("check", str(program), cwd=project)
+        return json.loads(result.stdout)
+
+    def test_allow_net_false_blocks_llm_and_web(self) -> None:
+        project = self._project(
+            "[permissions]\nallow_net = false\nallow_fs_write = [\".\"]\nallow_exec = false\n"
+        )
+        payload = self._check(project, "use ai.core\nuse llm.core\n")
+        codes = [d["code"] for d in payload["diagnostics"]]
+        self.assertIn("AE0400", codes)
+        self.assertTrue(
+            any("allow_net" in d["message"] for d in payload["diagnostics"]),
+            payload["diagnostics"],
+        )
+
+        payload = self._check(project, "use ai.core\nuse web.core\n")
+        codes = [d["code"] for d in payload["diagnostics"]]
+        self.assertIn("AE0400", codes)
+
+    def test_allow_net_true_permits_llm_and_web(self) -> None:
+        project = self._project(
+            "[permissions]\nallow_net = true\nallow_fs_write = [\".\"]\nallow_exec = false\n"
+        )
+        payload = self._check(project, "use ai.core\nuse llm.core\n")
+        codes = [d["code"] for d in payload["diagnostics"]]
+        self.assertNotIn("AE0400", codes)
+
+    def test_no_manifest_is_legacy_permissive(self) -> None:
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="aether_nomanifest_"))
+        program = directory / "free.ae"
+        program.write_text("use ai.core\nuse llm.core\n", newline="\n")
+        payload = json.loads(run_cli("check", str(program), cwd=directory).stdout)
+        codes = [d["code"] for d in payload["diagnostics"]]
+        self.assertNotIn("AE0400", codes)
+
+    def test_allow_fs_write_gates_save_json(self) -> None:
+        project = self._project(
+            "[permissions]\nallow_net = false\nallow_fs_write = [\"out/\"]\nallow_exec = false\n"
+        )
+        outside = self._check(
+            project,
+            "use ai.core\nuse data.core\n\ntask W:\n"
+            '    save_json(42, "report.json")\n',
+        )
+        violations = [d for d in outside["diagnostics"] if d["code"] == "AE0400"]
+        self.assertTrue(violations, "save_json outside allowed paths must violate")
+        self.assertIn("report.json", violations[0]["message"])
+
+        inside = self._check(
+            project,
+            "use ai.core\nuse data.core\n\ntask W:\n"
+            '    save_json(42, "out/report.json")\n',
+        )
+        violations = [d for d in inside["diagnostics"] if d["code"] == "AE0400"]
+        self.assertFalse(violations, "save_json inside allowed paths must pass")
+
+    def test_allow_fs_write_gates_write_file(self) -> None:
+        project = self._project(
+            "[permissions]\nallow_net = false\nallow_fs_write = [\"out/\"]\nallow_exec = false\n"
+        )
+        payload = self._check(
+            project,
+            "use ai.core\nuse sys.core\n\ntask W:\n"
+            '    write_file("leak.txt", "data")\n',
+        )
+        self.assertTrue(
+            any(d["code"] == "AE0400" for d in payload["diagnostics"]),
+            payload["diagnostics"],
+        )
+
+    def test_path_traversal_blocked_by_capability(self) -> None:
+        project = self._project(
+            "[permissions]\nallow_net = false\nallow_fs_write = [\"out/\"]\nallow_exec = false\n"
+        )
+        payload = self._check(
+            project,
+            "use ai.core\nuse sys.core\n\ntask W:\n"
+            '    write_file("../escape.txt", "data")\n',
+        )
+        self.assertTrue(
+            any(d["code"] == "AE0400" for d in payload["diagnostics"]),
+            payload["diagnostics"],
+        )
+
+    def test_capability_violation_has_actionable_hint(self) -> None:
+        project = self._project(
+            "[permissions]\nallow_net = false\nallow_fs_write = [\"out/\"]\nallow_exec = false\n"
+        )
+        payload = self._check(project, "use ai.core\nuse llm.core\n")
+        violation = next(d for d in payload["diagnostics"] if d["code"] == "AE0400")
+        self.assertIn("allow_net", violation["hint"])
+        self.assertIn("aether.toml", violation["hint"])
 
 
 class FuzzedSyntaxTests(unittest.TestCase):

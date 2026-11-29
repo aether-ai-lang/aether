@@ -25,6 +25,12 @@ entry = "src/main.ae"
 
 [dependencies]
 # Install more with: aether install <git-url-or-path>
+
+[permissions]
+# Static capability sandbox: enforced at compile time (AE0400 on violation).
+allow_net = false           # llm.core / web.core require network access
+allow_fs_write = ["out/"]   # writable paths, relative to the project root
+allow_exec = false          # reserved for future exec intents
 """
 
 MAIN_TEMPLATE = """\

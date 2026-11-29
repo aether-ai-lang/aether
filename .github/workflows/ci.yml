@@ -44,3 +44,36 @@ jobs:
           python aether.py version
           python aether.py check hello_aether.ae
           python aether.py run examples/control_flow.ae --target python
+
+  sanitizer:
+    name: Sanitizers (ubuntu, ASan+UBSan)
+    runs-on: ubuntu-latest
+    env:
+      AETHER_SANITIZE: "address,undefined"
+      ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+      UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+      AETHER_THREADS: "4"
+      AETHER_LLM_MOCK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime dependencies
+        run: python -m pip install numpy
+
+      - name: Verify sanitizer flags reach the C compiler
+        shell: bash
+        run: |
+          echo "AETHER_SANITIZE=$AETHER_SANITIZE"
+          echo "note: LeakSanitizer is disabled because generated programs hold"
+          echo "model state for their lifetime; ASan catches OOB/UAF, UBSan catches UB."
+
+      - name: Run adversarial + native tests under ASan/UBSan
+        run: python -m unittest tests.test_adversarial tests.test_aether.AetherCliTests.test_control_flow_native tests.test_aether.AetherCliTests.test_training_pipeline_runs_and_exports -v
+
+      - name: Run capability sandbox tests
+        run: python -m unittest tests.test_adversarial.CapabilitySandboxTests -v

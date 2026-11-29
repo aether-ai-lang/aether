@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import difflib
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from .ast_nodes import Arg, Binary, Call, Function, Literal, Modifier, Name, Program, Stmt, Task, Unary
 from .project import find_packages_dir, package_functions
@@ -15,6 +17,81 @@ from .diagnostics import (
     replace_line_patch,
     replace_span_patch,
 )
+
+# Intents that require network access; gated by the allow_net capability.
+_CAPABILITY_NET_MODULES = ("web.core", "llm.core")
+
+
+def _discover_manifest(source_path: str) -> Path | None:
+    """Walk up from a source file looking for an aether.toml manifest."""
+    try:
+        directory = Path(source_path).resolve().parent
+    except Exception:
+        return None
+    for _ in range(5):
+        candidate = directory / "aether.toml"
+        if candidate.is_file():
+            return candidate
+        if directory.parent == directory:
+            break
+        directory = directory.parent
+    return None
+
+
+def _toml_permissions_fallback(text: str) -> dict:
+    """Minimal [permissions] parser for environments without tomllib (3.10)."""
+    result: dict = {}
+    in_section = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("["):
+            in_section = stripped == "[permissions]"
+            continue
+        if not in_section or not stripped or stripped.startswith("#"):
+            continue
+        match = re.match(r"^(allow_\w+)\s*=\s*(.+)$", stripped)
+        if not match:
+            continue
+        key, raw_value = match.group(1), match.group(2).strip()
+        if key == "allow_fs_write":
+            result[key] = re.findall(r'"([^"]*)"', raw_value)
+        elif raw_value in ("true", "false"):
+            result[key] = raw_value == "true"
+    return result
+
+
+def _parse_capabilities(manifest: Path) -> dict | None:
+    """Extract [permissions] from an aether.toml manifest.
+
+    Returns None when the manifest has no [permissions] section (legacy
+    permissive mode). Raises ValueError when the manifest is malformed.
+    """
+    text = manifest.read_text(encoding="utf-8-sig")
+    if "[permissions]" not in text:
+        return None
+    data = None
+    try:
+        import tomllib
+
+        data = tomllib.loads(text)
+    except ModuleNotFoundError:
+        data = _toml_permissions_fallback(text)
+    except Exception as exc:
+        raise ValueError(f"aether.toml: {exc}") from exc
+    if not isinstance(data, dict):
+        return None
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict):
+        return None
+    fs_write = permissions.get("allow_fs_write", [])
+    if isinstance(fs_write, str):
+        fs_write = [fs_write]
+    return {
+        "allow_net": bool(permissions.get("allow_net", False)),
+        "allow_exec": bool(permissions.get("allow_exec", False)),
+        "allow_fs_write": [str(entry) for entry in fs_write],
+        "root": str(manifest.parent),
+    }
 from pathlib import Path
 
 ALLOWED_MODULES = {"ai.core", "web.core", "agent.core", "data.core", "llm.core", "sys.core"}
@@ -116,6 +193,21 @@ class Checker:
         self.reported_missing_data = False
         self.reported_missing_llm = False
         self.reported_missing_sys = False
+        self.capabilities = None
+        self.capability_error = None
+        try:
+            manifest = _discover_manifest(program.path)
+            if manifest is not None:
+                parsed = _parse_capabilities(manifest)
+                if parsed is not None:
+                    self.capabilities = parsed
+        except ValueError as exc:
+            # Unparseable manifest → deny-by-default + loud diagnostic.
+            self.capabilities = {
+                "allow_net": False, "allow_exec": False,
+                "allow_fs_write": [], "root": str(Path(program.path).parent),
+            }
+            self.capability_error = str(exc)
         self.functions: dict[str, Function] = {f.name: f for f in program.functions}
 
     # ------------------------------------------------------------------ utils
@@ -160,6 +252,13 @@ class Checker:
 
     # ------------------------------------------------------------- top level
     def check(self) -> list[Diagnostic]:
+        if self.capability_error:
+            self.error(
+                "AE0000",
+                f"aether.toml could not be parsed: {self.capability_error}",
+                1, 1,
+                hint="Fix the manifest syntax; capabilities are deny-by-default while the manifest is unparseable.",
+            )
         self.check_uses()
         for function in self.program.functions:
             self.check_function(function)
@@ -221,6 +320,18 @@ class Checker:
                         use.line,
                         use.column,
                         hint=f"Run: aether install <git-url-or-path>   (expected {installed})",
+                    )
+                continue
+
+            # Capability sandbox: network intents gated by allow_net.
+            if use.module in _CAPABILITY_NET_MODULES and self.capabilities is not None:
+                if not self.capabilities.get("allow_net", False):
+                    self.error(
+                        "AE0400",
+                        f"capability violation: allow_net = false denies '{use.module}'",
+                        use.line,
+                        use.column,
+                        hint="Set allow_net = true in aether.toml [permissions], or remove the network intent.",
                     )
                 continue
 
@@ -1023,6 +1134,7 @@ class Checker:
 
         if path is None:
             return ERROR
+        self.check_fs_write_capability(path, call.line, call.column, "save_json")
         return Ty("int")
 
     # -------------------------------------------------------- memory + reductions
@@ -1301,6 +1413,10 @@ class Checker:
                         getattr(content, "column", call.column),
                         hint="write_file takes strings and numbers.",
                     )
+            if isinstance(path, Literal) and isinstance(path.value, str) and path.value:
+                self.check_fs_write_capability(
+                    path.value, call.line, call.column, "write_file"
+                )
             return Ty("int")
         return Ty("str")
 
@@ -1409,6 +1525,44 @@ class Checker:
                 yield from Checker._iter_function_stmts(stmt.body)
             if stmt.else_body:
                 yield from Checker._iter_function_stmts(stmt.else_body)
+
+    # ------------------------------------------------- capability fs-write gate
+    def check_fs_write_capability(
+        self, rel_path: str, line: int, column: int, intent: str
+    ) -> None:
+        """Static capability gate: writes must land inside allow_fs_write dirs."""
+        if self.capabilities is None:
+            return  # no manifest → legacy permissive mode
+        allowed = self.capabilities.get("allow_fs_write", [])
+        if isinstance(allowed, bool):
+            if allowed:
+                return  # allow_fs_write = true → source tree writable
+            allowed = []
+        source_dir = Path(self.path).resolve().parent
+        target = Path(rel_path)
+        if not target.is_absolute():
+            target = source_dir / target
+        real = os.path.realpath(target)
+        real_str = os.path.normcase(str(real))
+        root = self.capabilities.get("root", str(source_dir))
+        for entry in allowed:
+            base = Path(entry)
+            if not base.is_absolute():
+                base = Path(root) / base
+            base_real = os.path.normcase(str(Path(os.path.realpath(base))))
+            if real_str == base_real or real_str.startswith(base_real + os.sep):
+                return  # inside an allowed directory
+        self.error(
+            "AE0400",
+            f"capability violation: '{intent}' writes to '{rel_path}', outside "
+            f"allowed write paths {allowed}",
+            line,
+            column,
+            hint=(
+                "Add the target directory to allow_fs_write in aether.toml "
+                "[permissions], or write inside an allowed directory."
+            ),
+        )
 
     # -------------------------------------------------------- intent: load_model
     def check_load_model(self, call: Call) -> Ty:
@@ -2027,7 +2181,9 @@ class Checker:
                 stmt.column,
                 hint='Example: export model -> "model.ae.bin"',
             )
-        elif len(stmt.path) > 240:
+        else:
+            self.check_fs_write_capability(stmt.path, stmt.line, stmt.column, "export")
+        if not stmt.path:
             self.error(
                 "AE0212",
                 "Export path is too long",

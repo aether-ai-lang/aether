@@ -3253,6 +3253,8 @@ def compile_c(
             toolchain=toolchain,
         )
 
+    sanitize = os.environ.get("AETHER_SANITIZE", "").strip()
+
     if toolchain.kind == "msvc":
         command = [
             toolchain.compiler,
@@ -3282,7 +3284,13 @@ def compile_c(
             str(source_file),
             "-lm",
         ]
-        if toolchain.has_blas and toolchain.include_dir and toolchain.lib_dir:
+        if sanitize:
+            # Sanitizer mode: ASan/UBSan instrumented, OpenBLAS omitted so the
+            # blocked-sgemm fallback is fully instrumented too.
+            for flag in sanitize.split(","):
+                command.insert(1, f"-fsanitize={flag.strip()}")
+            command += ["-fno-omit-frame-pointer", "-g"]
+        elif toolchain.has_blas and toolchain.include_dir and toolchain.lib_dir:
             command += [
                 "-DAETHER_OPENBLAS",
                 f"-I{toolchain.include_dir}",

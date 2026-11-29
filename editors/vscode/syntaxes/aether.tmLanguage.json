@@ -1,0 +1,98 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Aether",
+  "scopeName": "source.aether",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#intents" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#types" },
+    { "include": "#identifiers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.number-sign.aether", "match": "#.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.aether",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.aether", "match": "\\\\[\"\\\\nrt]" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.aether",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "name": "constant.character.escape.aether", "match": "\\\\['\\\\nrt]" }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.aether",
+          "match": "\\b(if|else|while|repeat|for|times|max_iters|train|on|export|serve|port|route)\\b"
+        },
+        {
+          "name": "keyword.declaration.aether",
+          "match": "\\b(use|let|fn|task|return|emit)\\b"
+        },
+        {
+          "name": "keyword.modifier.aether",
+          "match": "\\b(auto_hardware|self_heal|stream_output|optimize|model)\\b"
+        }
+      ]
+    },
+    "intents": {
+      "patterns": [
+        {
+          "name": "support.function.intent.aether",
+          "match": "\\b(tensor|load_data|load_csv|load_json|load_model|neural_net|classifier|run|save_json|remember|recall|mean|sum|min|max|argmax|str|read_file|write_file|ask|llm|plan)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.aether",
+          "match": "\\b(\\d+(\\.\\d+)?)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.aether",
+          "match": "(->|==|!=|>=|<=|[-+*/%<>])"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.aether",
+          "match": "\\b(int|float|str|bool|tensor|dataset|model|stream)\\b"
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "name": "entity.name.type.task.aether",
+          "match": "\\b(task\\s+)([A-Z][A-Za-z0-9_]*)"
+        }
+      ]
+    }
+  }
+}

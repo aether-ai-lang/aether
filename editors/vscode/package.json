@@ -1,0 +1,54 @@
+{
+  "name": "aether-lang",
+  "displayName": "Aether Language Support",
+  "description": "Syntax highlighting, diagnostics, and self-healing fix_patch code actions for Aether (.ae) programs.",
+  "version": "1.0.0",
+  "publisher": "aether-ai-lang",
+  "license": "MIT",
+  "repository": { "url": "https://github.com/aether-ai-lang/aether" },
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Linters"],
+  "activationEvents": ["onLanguage:aether"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "aether",
+        "aliases": ["Aether", "aether"],
+        "extensions": [".ae"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "aether",
+        "scopeName": "source.aether",
+        "path": "./syntaxes/aether.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Aether",
+      "properties": {
+        "aether.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to aether.py. Leave empty to auto-detect a source checkout; packaged VSIX users should set this explicitly."
+        },
+        "aether.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Python interpreter to launch the LSP server with."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.6.0"
+  }
+}

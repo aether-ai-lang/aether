@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -97,6 +98,15 @@ def analyze(path: Path) -> dict:
                 "AE0000",
                 f"File not found: {path}",
                 hint="Pass the path to an existing .ae file.",
+            )
+        ]
+        return result
+    except (UnicodeDecodeError, UnicodeError):
+        result["diagnostics"] = [
+            Diagnostic(
+                "AE0000",
+                f"File is not valid UTF-8: {path}",
+                hint="Aether sources must be UTF-8 encoded.",
             )
         ]
         return result
@@ -199,6 +209,64 @@ def print_json(payload: dict, compact: bool = False) -> None:
         print(json.dumps(payload, separators=(",", ":")))
     else:
         print(json.dumps(payload, indent=2))
+
+
+_TRACE_TIMING_KEYS = {
+    "ms", "epoch_ms", "elapsed_ms", "total_ms", "compile_ms", "wall_ms",
+}
+
+
+def _trace_semantic(value):
+    """Recursively remove wall-clock and throughput measurements."""
+    if isinstance(value, dict):
+        return {
+            key: _trace_semantic(item)
+            for key, item in value.items()
+            if key not in _TRACE_TIMING_KEYS and not key.endswith("_per_s")
+        }
+    if isinstance(value, list):
+        return [_trace_semantic(item) for item in value]
+    return value
+
+
+def write_trace(path: Path, trace: dict) -> None:
+    """Write a replayable trace with timing-independent output identity.
+
+    Compiler phase timings remain available for diagnostics, but are excluded
+    from the digest. Runtime events are normalized the same way on every
+    backend, so repeated fixed-seed runs have an identical output digest.
+    """
+    document = dict(trace)
+    document["events"] = _trace_semantic(trace.get("events", []))
+    result = document.get("result")
+    if isinstance(result, dict):
+        result = _trace_semantic(result)
+        document["result"] = result
+    digest_payload = {
+        "diagnostics": document.get("diagnostics", []),
+        "events": document["events"],
+        "result": result,
+    }
+    canonical = json.dumps(
+        digest_payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    document["output_digest"] = hashlib.sha256(canonical).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(document, indent=2, sort_keys=True, default=str),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def trace_fix_patch(path: Path, result: dict) -> str | None:
+    """Return the compiler's combined source patch for the audit document."""
+    diagnostics = result.get("diagnostics", [])
+    if result.get("source") is not None:
+        patch = merged_fix_patch(str(path), result["source"].splitlines(), diagnostics)
+        if patch:
+            return patch
+    return next((d.fix_patch for d in diagnostics if d.fix_patch), None)
 
 
 def display_path(path: Path) -> str:
@@ -426,7 +494,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     errors = [d for d in diagnostics if d.severity == "error"]
 
     if errors or not path.is_file():
-        print_json(error_payload(path, result, compact=False))
+        payload = error_payload(path, result, compact=False)
+        print_json(payload)
+        if getattr(args, "trace_out", None):
+            trace_data = {
+                "aether": AETHER_VERSION,
+                "file": str(path),
+                "phases": {
+                    "parse": {"ms": round(result["parse_ms"], 3), "tokens": result["tokens"]},
+                    "check": {"ms": round(result["check_ms"], 3), "errors": len(errors)},
+                },
+                "diagnostics": [d.to_dict() for d in diagnostics],
+                "events": [],
+            }
+            if payload.get("fix_patch"):
+                trace_data["fix_patch"] = payload["fix_patch"]
+            write_trace(Path(args.trace_out), trace_data)
         return 1 if path.is_file() else 2
 
     ui = UI(sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR"))
@@ -598,6 +681,34 @@ def cmd_run(args: argparse.Namespace) -> int:
             (e for e in reversed(events) if e["event"] == "summary"),
             None,
         )
+        if getattr(args, "trace_out", None):
+            from .gpu import probe_gpu
+
+            gpu_info = probe_gpu()
+            trace_data = {
+                "aether": AETHER_VERSION,
+                "file": str(path),
+                "task": task_name,
+                "target": "python",
+                "phases": {
+                    "parse": {"ms": round(result["parse_ms"], 3), "tokens": result["tokens"]},
+                    "check": {"ms": round(result["check_ms"], 3)},
+                    "codegen": {"ms": round(build_ms, 3), "artifact": str(out_file)},
+                    "run": {"ms": round(elapsed_ms, 3), "event_count": len(events)},
+                },
+                "hardware": {
+                    "tier": gpu_info.get("tier", "cpu"),
+                    "gpu": gpu_info.get("name"),
+                    "threads": int(os.environ.get("AETHER_THREADS", str(os.cpu_count() or 1))),
+                },
+                "diagnostics": [d.to_dict() for d in diagnostics],
+                "events": events,
+                "result": summary,
+            }
+            patch = trace_fix_patch(path, result)
+            if patch:
+                trace_data["fix_patch"] = patch
+            write_trace(Path(args.trace_out), trace_data)
         payload = {
             "status": "ok",
             "aether": AETHER_VERSION,
@@ -987,6 +1098,32 @@ def _run_native(
             print_json(payload)
             return 3
         summary = next((e for e in reversed(events) if e["event"] == "summary"), None)
+        if getattr(args, "trace_out", None):
+            trace_data = {
+                "aether": AETHER_VERSION,
+                "file": str(path),
+                "task": task_name,
+                "target": "c",
+                "phases": {
+                    "parse": {"ms": round(result["parse_ms"], 3), "tokens": result["tokens"]},
+                    "check": {"ms": round(result["check_ms"], 3)},
+                    "codegen": {"ms": round(native.compile_ms, 3), "artifact": str(native.source_file)},
+                    "run": {"ms": round(wall_ms, 3), "event_count": len(events)},
+                },
+                "hardware": {
+                    "tier": "cpu",
+                    "target": "c",
+                    "compiler": toolchain.version,
+                    "blas": toolchain.blas_name,
+                },
+                "diagnostics": [d.to_dict() for d in result["diagnostics"]],
+                "events": events,
+                "result": summary,
+            }
+            patch = trace_fix_patch(path, result)
+            if patch:
+                trace_data["fix_patch"] = patch
+            write_trace(Path(args.trace_out), trace_data)
         payload = {
             "status": "ok",
             "aether": AETHER_VERSION,
@@ -1066,6 +1203,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunks", type=int, default=8, help="number of streaming chunks (default: 8)"
     )
     run_parser.add_argument(
+        "--trace-out",
+        dest="trace_out",
+        help="write a deterministic JSON audit trace to the given path",
+    )
+    run_parser.add_argument(
         "--target",
         choices=("auto", "c", "cuda", "opencl", "python"),
         default="auto",
@@ -1119,6 +1261,25 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument("name", help="project name (also the directory name)")
     init_parser.set_defaults(func=_cmd_init)
 
+    trace_parser = subparsers.add_parser(
+        "trace", help="compile + run with a deterministic JSON audit trace"
+    )
+    trace_parser.add_argument("file", help="path to a .ae source file")
+    trace_parser.add_argument("--task", help="task to trace (default: first task)")
+    trace_parser.add_argument(
+        "--trace-out",
+        dest="trace_out",
+        help="path for the JSON trace (default: <file>.trace.json next to the source)",
+    )
+    trace_parser.add_argument("--chunks", type=int, default=8)
+    trace_parser.add_argument("--build-dir", help="directory for generated artifacts")
+    trace_parser.set_defaults(func=cmd_trace)
+
+    lsp_parser = subparsers.add_parser(
+        "lsp", help="run the Aether language server (LSP over stdio) for editors"
+    )
+    lsp_parser.set_defaults(func=_cmd_lsp)
+
     install_parser = subparsers.add_parser(
         "install",
         help="install a reusable .ae module package into .aether_packages/",
@@ -1147,6 +1308,121 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp import run_mcp
 
     return run_mcp()
+
+
+def _cmd_lsp(args: argparse.Namespace) -> int:
+    from .lsp import run_lsp
+
+    return run_lsp()
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    """Compile + run a .ae program, capturing a deterministic JSON audit trace."""
+    path = Path(args.file)
+    result = analyze(path)
+    diagnostics: list[Diagnostic] = result["diagnostics"]
+    errors = [d for d in diagnostics if d.severity == "error"]
+
+    if errors or not path.is_file():
+        payload = error_payload(path, result, compact=False)
+        print_json(payload)
+        if getattr(args, "trace_out", None):
+            trace_data = {
+                "aether": AETHER_VERSION,
+                "file": str(path),
+                "task": args.task,
+                "phases": {
+                    "parse": {"ms": round(result["parse_ms"], 3), "tokens": result["tokens"]},
+                    "check": {"ms": round(result["check_ms"], 3), "errors": len(errors)},
+                },
+                "diagnostics": [d.to_dict() for d in diagnostics],
+                "events": [],
+                "hardware": {},
+            }
+            if payload.get("fix_patch"):
+                trace_data["fix_patch"] = payload["fix_patch"]
+            write_trace(Path(args.trace_out), trace_data)
+        return 1 if path.is_file() else 2
+
+    program = result["program"]
+    task_name = args.task or (program.tasks[0].name if program.tasks else None)
+    if task_name is None:
+        print_json(error_payload(path, result, compact=False))
+        return 1
+
+    task_names = [task.name for task in program.tasks]
+    if task_name not in task_names:
+        print_json({"status": "error", "code": "AE0503", "message": f"Unknown task '{task_name}'"})
+        return 1
+
+    trace: dict = {
+        "aether": AETHER_VERSION,
+        "file": str(path),
+        "task": task_name,
+        "phases": {},
+        "diagnostics": [d.to_dict() for d in diagnostics],
+        "events": [],
+        "hardware": {},
+    }
+
+    trace["phases"]["parse"] = {"ms": round(result["parse_ms"], 3), "tokens": result["tokens"]}
+    trace["phases"]["check"] = {"ms": round(result["check_ms"], 3), "errors": len(errors)}
+
+    build_started = time.perf_counter()
+    try:
+        out_file, generated, build_ms, code = build(program, path, args.build_dir)
+    except Exception as exc:
+        print_json({"status": "error", "code": "AE9999", "message": f"Codegen: {exc}"})
+        return 1
+    trace["phases"]["codegen"] = {
+        "ms": round((time.perf_counter() - build_started) * 1000, 3),
+        "artifact": str(out_file),
+    }
+
+    namespace: dict = {}
+    exec(code, namespace)
+
+    from .gpu import probe_gpu
+    gpu = probe_gpu()
+    trace["hardware"] = {
+        "tier": gpu.get("tier", "cpu"),
+        "gpu": gpu.get("name"),
+        "cuda": gpu.get("cuda_gpu", False),
+        "opencl": gpu.get("opencl", False),
+        "threads": int(os.environ.get("AETHER_THREADS", str(os.cpu_count() or 1))),
+    }
+
+    events: list[dict] = []
+    from .runtime import Runtime
+
+    runtime = Runtime(chunks=args.chunks, on_event=events.append, base_dir=path.parent)
+    namespace = {}
+    exec(code, namespace)
+    tasks = namespace["build"](runtime)
+
+    run_started = time.perf_counter()
+    try:
+        tasks[task_name](runtime)
+    except Exception as exc:
+        trace["runtime_error"] = f"{type(exc).__name__}: {exc}"
+        trace["phases"]["run"] = {"event_count": len(events)}
+        trace["events"] = events
+        output_path = Path(args.trace_out) if args.trace_out else path.with_suffix(".trace.json")
+        write_trace(output_path, trace)
+        print_json(trace)
+        return 3
+    elapsed = (time.perf_counter() - run_started) * 1000.0
+
+    trace["phases"]["run"] = {"ms": round(elapsed, 3), "event_count": len(events)}
+    trace["events"] = events
+    patch = trace_fix_patch(path, result)
+    if patch:
+        trace["fix_patch"] = patch
+
+    output_path = Path(args.trace_out) if args.trace_out else path.with_suffix(".trace.json")
+    write_trace(output_path, trace)
+    print(f"trace written to {output_path}")
+    return 0
 
 
 def _cmd_init(args: argparse.Namespace) -> int:

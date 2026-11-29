@@ -14,6 +14,26 @@ All notable changes to Aether. Formats follow [Keep a Changelog](https://keepach
   ubuntu-latest, macos-latest, and windows-latest on every push/PR to main.
 - **Official landing page** — `docs/index.html`, ready for GitHub Pages.
 - `AETHER_API_KEY` bearer auth for the native HTTP server (see SECURITY.md).
+- **Static capability sandbox** — `aether.toml [permissions]` gates network and
+  filesystem-write intents at compile time with actionable `AE0400` diagnostics.
+- **Replayable audit traces** — `aether trace` and `run --trace-out` record compiler
+  phases, dispatch, diagnostics/`fix_patch`, runtime events, and a deterministic
+  SHA-256 output digest.
+- **Standard ONNX export** — `export model -> "model.onnx"` emits Gemm→Relu→Gemm
+  ONNX 13 graphs from both Python and C99 backends, without protobuf dependencies.
+- **VS Code language support** — `aether lsp` publishes live diagnostics and
+  quickfixes; `editors/vscode/` packages to an installable VSIX.
+- **1,000-case seeded fuzzing** — malformed `.ae`, CSV, and AEB1 inputs produce
+  structured errors without unhandled crashes.
+- **Reproducible benchmarks** — `benchmarks/reproduce.py` records the full software
+  and hardware fingerprint and checks C99↔Python numerical parity.
+- **ASan/UBSan CI** — native adversarial and pipeline tests run instrumented on Ubuntu.
+- Hardened AEB1/CSV bounds, atomic memory writes, MCP workspace confinement, and
+  held-out 80/20 validation metrics.
+
+### Fixed
+- Non-UTF-8 source files now produce a structured `AE0000` diagnostic rather than
+  an unhandled `UnicodeDecodeError` (found by the fuzz suite).
 
 ## [0.8.0] — Packages, Planning & the OpenCL Tier
 

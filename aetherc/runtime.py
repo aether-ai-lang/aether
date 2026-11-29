@@ -19,6 +19,140 @@ F32 = np.float32
 MODEL_MAGIC = b"AEB1"
 MODEL_VERSION = 1
 MODEL_HEADER = struct.Struct("<4sIIIIIII")
+ONNX_OPSET = 13
+
+
+def _pb_varint(value: int) -> bytes:
+    result = bytearray()
+    while value > 0x7F:
+        result.append((value & 0x7F) | 0x80)
+        value >>= 7
+    result.append(value & 0x7F)
+    return bytes(result)
+
+
+def _pb_tag(field: int, wire: int) -> bytes:
+    return _pb_varint((field << 3) | wire)
+
+
+def _pb_len(field: int, data: bytes) -> bytes:
+    return _pb_tag(field, 2) + _pb_varint(len(data)) + data
+
+
+def _pb_str(field: int, value: str) -> bytes:
+    return _pb_len(field, value.encode("utf-8"))
+
+
+def _pb_floats_packed(field: int, values) -> bytes:
+    import struct as _s
+    payload = _s.pack(f"<{len(values)}f", *values)
+    return _pb_len(field, payload)
+
+
+def _pb_ints_packed(field: int, values) -> bytes:
+    result = bytearray()
+    for v in values:
+        result += _pb_varint(v if v >= 0 else v + (1 << 64))
+    return _pb_len(field, bytes(result))
+
+
+def _pb_int(field: int, value: int) -> bytes:
+    return _pb_tag(field, 0) + _pb_varint(value if value >= 0 else value + (1 << 64))
+
+
+def _pb_float(field: int, value: float) -> bytes:
+    import struct as _s
+    return _pb_tag(field, 5) + _s.pack("<f", value)
+
+
+def _onnx_attribute(name: str, attr_type: int, f=None, i=None) -> bytes:
+    msg = _pb_str(1, name) + _pb_int(20, attr_type)
+    if attr_type == 1 and f is not None:  # FLOAT
+        msg += _pb_float(2, f)
+    if attr_type == 2 and i is not None:  # INT
+        msg += _pb_int(3, i)
+    return msg
+
+
+def _onnx_tensor(name: str, dims: list, data: np.ndarray) -> bytes:
+    msg = _pb_ints_packed(1, dims)
+    msg += _pb_int(2, 1)  # FLOAT
+    msg += _pb_str(8, name)
+    flat = data.flatten().tolist()
+    msg += _pb_floats_packed(4, flat)
+    return msg
+
+
+def _onnx_value_info(name: str, dims: list) -> bytes:
+    shape_dims = bytearray()
+    for d in dims:
+        if d > 0:
+            shape_dims += _pb_len(1, _pb_int(1, d))
+        else:
+            shape_dims += _pb_len(1, b"")
+    tensor_type = _pb_int(1, 1) + _pb_len(2, bytes(shape_dims))
+    type_proto = _pb_len(1, tensor_type)
+    return _pb_str(1, name) + _pb_len(2, type_proto)
+
+
+def _onnx_gemm_node(input_a: str, input_b: str, input_c: str,
+                    output: str, node_name: str) -> bytes:
+    msg = _pb_str(1, input_a) + _pb_str(1, input_b) + _pb_str(1, input_c)
+    msg += _pb_str(2, output)
+    msg += _pb_str(3, node_name)
+    msg += _pb_str(4, "Gemm")
+    # Each AttributeProto is a separate `repeated attribute = 5` entry.
+    # Weights are stored [in, out] (K, N), so transB=0.
+    for attr in (
+        _onnx_attribute("alpha", 1, f=1.0),
+        _onnx_attribute("beta", 1, f=1.0),
+        _onnx_attribute("transB", 2, i=0),
+    ):
+        msg += _pb_len(5, attr)
+    return msg
+
+
+def _onnx_relu_node(input_name: str, output: str, node_name: str) -> bytes:
+    return _pb_str(1, input_name) + _pb_str(2, output) + _pb_str(3, node_name) + _pb_str(4, "Relu")
+
+
+def _build_onnx_proto(model) -> bytes:
+    """Serialize a Model to ONNX protobuf wire format (pure Python, no deps)."""
+    in_dim, hid, out_dim = model.in_dim, model.hidden, model.out_dim
+
+    # Node protos
+    n1 = _onnx_gemm_node("X", "W1", "B1", "H1", "fc1")
+    n2 = _onnx_relu_node("H1", "H2", "relu1")
+    n3 = _onnx_gemm_node("H2", "W2", "B2", "Y", "fc2")
+    nodes = _pb_len(1, n1) + _pb_len(1, n2) + _pb_len(1, n3)
+
+    # Initializer protos (weights)
+    inits = (
+        _pb_len(5, _onnx_tensor("W1", [in_dim, hid], model.w1)) +
+        _pb_len(5, _onnx_tensor("B1", [hid], model.b1)) +
+        _pb_len(5, _onnx_tensor("W2", [hid, out_dim], model.w2)) +
+        _pb_len(5, _onnx_tensor("B2", [out_dim], model.b2))
+    )
+
+    # Graph input/output value infos (dynamic batch: first dim omitted)
+    graph_inputs = _pb_len(11, _onnx_value_info("X", [0, in_dim]))
+    graph_outputs = _pb_len(12, _onnx_value_info("Y", [0, out_dim]))
+
+    # Graph proto: nodes=1, name=2, initializer=5, input=11, output=12
+    graph = (nodes + _pb_str(2, "aether_graph") + inits +
+             graph_inputs + graph_outputs)
+
+    # Model proto: ir_version=1, producer_name=2, producer_version=3,
+    #              graph=7, opset_import=8
+    opset = _pb_str(1, "") + _pb_int(2, ONNX_OPSET)
+    model_proto = (
+        _pb_int(1, 6) +  # ir_version 6 (ONNX 1.13+)
+        _pb_str(2, "aether") +
+        _pb_str(3, "1.0.0") +
+        _pb_len(7, graph) +
+        _pb_len(8, opset)
+    )
+    return model_proto
 
 
 @dataclass
@@ -788,21 +922,27 @@ class Runtime:
             target = self.base_dir / target
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        kind = 1 if model.model_kind == "classifier" else 0
-        header = MODEL_HEADER.pack(
-            MODEL_MAGIC,
-            MODEL_VERSION,
-            kind,
-            model.in_dim,
-            model.hidden,
-            model.out_dim,
-            model.classes,
-            0,
-        )
-        with target.open("wb") as handle:
-            handle.write(header)
-            for array in (model.w1, model.b1, model.w2, model.b2):
-                handle.write(np.ascontiguousarray(array, dtype="<f4").tobytes())
+        if target.suffix == ".onnx":
+            data = _build_onnx_proto(model)
+            target.write_bytes(data)
+            fmt = "ONNX"
+        else:
+            kind = 1 if model.model_kind == "classifier" else 0
+            header = MODEL_HEADER.pack(
+                MODEL_MAGIC,
+                MODEL_VERSION,
+                kind,
+                model.in_dim,
+                model.hidden,
+                model.out_dim,
+                model.classes,
+                0,
+            )
+            with target.open("wb") as handle:
+                handle.write(header)
+                for array in (model.w1, model.b1, model.w2, model.b2):
+                    handle.write(np.ascontiguousarray(array, dtype="<f4").tobytes())
+            fmt = "AEB1"
 
         size = target.stat().st_size
         self._emit_event(
@@ -810,7 +950,7 @@ class Runtime:
             path=str(target),
             bytes=size,
             params=model.params,
-            format="AEB1",
+            format=fmt,
             kind=model.model_kind,
         )
         return target

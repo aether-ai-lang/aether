@@ -9,6 +9,8 @@ dist/
 # Compiled binaries and model weights
 *.exe
 *.bin
+*.onnx
+*.trace.json
 examples/report.json
 examples/llm_report.json
 *.memory.json
@@ -21,3 +23,5 @@ _dbg_secret.ae
 # OS / editor noise
 .DS_Store
 Thumbs.db
+node_modules/
+editors/vscode/*.vsix

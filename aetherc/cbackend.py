@@ -829,7 +829,15 @@ static void ae_json_escape(const char *src, char *dst, size_t cap) {
     dst[o] = 0;
 }
 
+static void ae_write_onnx(const Model *m, const char *path);
+
 static void ae_export(const Model *m, const char *path) {
+    /* ONNX format when the path ends with .onnx */
+    size_t path_len = strlen(path);
+    if (path_len >= 5 && strcmp(path + path_len - 5, ".onnx") == 0) {
+        ae_write_onnx(m, path);
+        return;
+    }
     uint32_t header[8];
     header[0] = 0x31424541u;  /* "AEB1" little-endian */
     header[1] = 1u;
@@ -1996,6 +2004,177 @@ static double ae_load_json_num(const char *path, const char *key) {
     ae_human("  [json]   %s%s%s = %.6g", resolved, key ? "['" : "", key ? key : "",
              key ? "']" : "", value);
     return value;
+}
+
+/* ---------------------------------------------------------- ONNX export */
+typedef struct { uint8_t *data; size_t len, cap; } PbBuf;
+static void pb_grow(PbBuf *b, size_t need) {
+    if (b->len + need <= b->cap) return;
+    b->cap = (b->len + need) * 2 + 64;
+    b->data = (uint8_t *)realloc(b->data, b->cap);
+    if (!b->data) { fprintf(stderr, "aether: onnx OOM\n"); exit(3); }
+}
+static void pb_raw(PbBuf *b, const void *src, size_t n) {
+    pb_grow(b, n); memcpy(b->data + b->len, src, n); b->len += n;
+}
+static void pb_varint(PbBuf *b, uint64_t v) {
+    uint8_t tmp[10]; int n = 0;
+    while (v > 0x7F) { tmp[n++] = (uint8_t)(v & 0x7F) | 0x80; v >>= 7; }
+    tmp[n++] = (uint8_t)v;
+    pb_raw(b, tmp, (size_t)n);
+}
+static void pb_tag(PbBuf *b, int field, int wire) { pb_varint(b, (uint64_t)((field << 3) | wire)); }
+static void pb_len_field(PbBuf *b, int field, const void *data, size_t len) {
+    pb_tag(b, field, 2); pb_varint(b, (uint64_t)len); pb_raw(b, data, len);
+}
+static void pb_str_field(PbBuf *b, int field, const char *s) {
+    pb_len_field(b, field, s, strlen(s));
+}
+static void pb_int_field(PbBuf *b, int field, int64_t v) {
+    pb_tag(b, field, 0); pb_varint(b, (uint64_t)v);
+}
+static void pb_float_field(PbBuf *b, int field, float v) {
+    uint32_t bits; memcpy(&bits, &v, 4);
+    pb_tag(b, field, 5); pb_raw(b, &bits, 4);
+}
+static void pb_floats_packed(PbBuf *b, int field, const float *v, size_t count) {
+    pb_tag(b, field, 2);
+    size_t payload = count * 4;
+    pb_varint(b, (uint64_t)payload);
+    pb_raw(b, v, payload);
+}
+static void pb_dims_packed(PbBuf *b, int field, const int *dims, int count) {
+    /* Packed repeated int64: raw varints only — no field tags inside. */
+    PbBuf tmp = {NULL, 0, 0};
+    for (int i = 0; i < count; i++) { pb_varint(&tmp, (uint64_t)dims[i]); }
+    pb_len_field(b, field, tmp.data, tmp.len);
+    free(tmp.data);
+}
+
+static void ae_write_onnx(const Model *m, const char *path) {
+    char resolved[1200];
+    ae_resolve_path(path, resolved, sizeof(resolved));
+    PbBuf buf = {NULL, 0, 0};
+
+    int dims_w1[2] = {m->in_dim, m->hidden};
+    int dims_b1[1] = {m->hidden};
+    int dims_w2[2] = {m->hidden, m->out_dim};
+    int dims_b2[1] = {m->out_dim};
+
+    /* Attribute protos for Gemm: alpha=1.0(F), beta=1.0(F), transB=0(I).
+     * Weights are stored [in, out] (K, N), so transB=0.
+     * Each AttributeProto is a separate `repeated attribute = 5` entry. */
+    PbBuf a1 = {NULL, 0, 0};
+    pb_str_field(&a1, 1, "alpha"); pb_int_field(&a1, 20, 1); pb_float_field(&a1, 2, 1.0f);
+    PbBuf a2 = {NULL, 0, 0};
+    pb_str_field(&a2, 1, "beta"); pb_int_field(&a2, 20, 1); pb_float_field(&a2, 2, 1.0f);
+    PbBuf a3 = {NULL, 0, 0};
+    pb_str_field(&a3, 1, "transB"); pb_int_field(&a3, 20, 2); pb_int_field(&a3, 3, 0);
+
+    /* Node 1: Gemm(X, W1, B1) → H1 */
+    PbBuf n1 = {NULL, 0, 0};
+    pb_str_field(&n1, 1, "X"); pb_str_field(&n1, 1, "W1"); pb_str_field(&n1, 1, "B1");
+    pb_str_field(&n1, 2, "H1"); pb_str_field(&n1, 3, "fc1"); pb_str_field(&n1, 4, "Gemm");
+    pb_len_field(&n1, 5, a1.data, a1.len);
+    pb_len_field(&n1, 5, a2.data, a2.len);
+    pb_len_field(&n1, 5, a3.data, a3.len);
+    /* Node 2: Relu(H1) → H2 */
+    PbBuf n2 = {NULL, 0, 0};
+    pb_str_field(&n2, 1, "H1"); pb_str_field(&n2, 2, "H2"); pb_str_field(&n2, 3, "relu1"); pb_str_field(&n2, 4, "Relu");
+    /* Node 3: Gemm(H2, W2, B2) → Y */
+    PbBuf n3 = {NULL, 0, 0};
+    pb_str_field(&n3, 1, "H2"); pb_str_field(&n3, 1, "W2"); pb_str_field(&n3, 1, "B2");
+    pb_str_field(&n3, 2, "Y"); pb_str_field(&n3, 3, "fc2"); pb_str_field(&n3, 4, "Gemm");
+    pb_len_field(&n3, 5, a1.data, a1.len);
+    pb_len_field(&n3, 5, a2.data, a2.len);
+    pb_len_field(&n3, 5, a3.data, a3.len);
+    free(a1.data); free(a2.data); free(a3.data);
+
+    /* Graph: nodes=1, name=2, initializer=5, input=11, output=12 */
+    PbBuf graph = {NULL, 0, 0};
+    pb_len_field(&graph, 1, n1.data, n1.len);
+    pb_len_field(&graph, 1, n2.data, n2.len);
+    pb_len_field(&graph, 1, n3.data, n3.len);
+    pb_str_field(&graph, 2, "aether_graph");
+    {
+        /* W1 initializer */
+        PbBuf init = {NULL, 0, 0};
+        pb_dims_packed(&init, 1, dims_w1, 2);
+        pb_int_field(&init, 2, 1); pb_str_field(&init, 8, "W1");
+        pb_floats_packed(&init, 4, m->w1, (size_t)m->in_dim * m->hidden);
+        pb_len_field(&graph, 5, init.data, init.len); free(init.data);
+        PbBuf init2 = {NULL, 0, 0};
+        pb_dims_packed(&init2, 1, dims_b1, 1);
+        pb_int_field(&init2, 2, 1); pb_str_field(&init2, 8, "B1");
+        pb_floats_packed(&init2, 4, m->b1, (size_t)m->hidden);
+        pb_len_field(&graph, 5, init2.data, init2.len); free(init2.data);
+        PbBuf init3 = {NULL, 0, 0};
+        pb_dims_packed(&init3, 1, dims_w2, 2);
+        pb_int_field(&init3, 2, 1); pb_str_field(&init3, 8, "W2");
+        pb_floats_packed(&init3, 4, m->w2, (size_t)m->hidden * m->out_dim);
+        pb_len_field(&graph, 5, init3.data, init3.len); free(init3.data);
+        PbBuf init4 = {NULL, 0, 0};
+        pb_dims_packed(&init4, 1, dims_b2, 1);
+        pb_int_field(&init4, 2, 1); pb_str_field(&init4, 8, "B2");
+        pb_floats_packed(&init4, 4, m->b2, (size_t)m->out_dim);
+        pb_len_field(&graph, 5, init4.data, init4.len); free(init4.data);
+    }
+    /* Input X: dynamic batch, fixed features.
+     * Nesting: ValueInfo.type(2) → TypeProto.tensor_type(1) → TensorTypeProto
+     * {elem_type(1)=FLOAT, shape(2) → TensorShapeProto.dim(1) → Dimension}. */
+    {
+        PbBuf vi = {NULL, 0, 0};
+        pb_str_field(&vi, 1, "X");
+        PbBuf ttype = {NULL, 0, 0};            /* TensorTypeProto */
+        pb_int_field(&ttype, 1, 1);            /* elem_type = FLOAT */
+        PbBuf shape = {NULL, 0, 0};
+        PbBuf dim0 = {NULL, 0, 0};             /* dynamic: empty Dimension */
+        pb_len_field(&shape, 1, dim0.data, dim0.len); free(dim0.data);
+        PbBuf dim1 = {NULL, 0, 0};
+        pb_int_field(&dim1, 1, m->in_dim);
+        pb_len_field(&shape, 1, dim1.data, dim1.len); free(dim1.data);
+        pb_len_field(&ttype, 2, shape.data, shape.len); free(shape.data);
+        PbBuf tproto = {NULL, 0, 0};           /* TypeProto */
+        pb_len_field(&tproto, 1, ttype.data, ttype.len); free(ttype.data);
+        pb_len_field(&vi, 2, tproto.data, tproto.len); free(tproto.data);
+        pb_len_field(&graph, 11, vi.data, vi.len); free(vi.data);
+    }
+    /* Output Y */
+    {
+        PbBuf vi = {NULL, 0, 0};
+        pb_str_field(&vi, 1, "Y");
+        PbBuf ttype = {NULL, 0, 0};
+        pb_int_field(&ttype, 1, 1);
+        PbBuf shape = {NULL, 0, 0};
+        PbBuf dim0 = {NULL, 0, 0};
+        pb_len_field(&shape, 1, dim0.data, dim0.len); free(dim0.data);
+        PbBuf dim1 = {NULL, 0, 0};
+        pb_int_field(&dim1, 1, m->out_dim);
+        pb_len_field(&shape, 1, dim1.data, dim1.len); free(dim1.data);
+        pb_len_field(&ttype, 2, shape.data, shape.len); free(shape.data);
+        PbBuf tproto = {NULL, 0, 0};
+        pb_len_field(&tproto, 1, ttype.data, ttype.len); free(ttype.data);
+        pb_len_field(&vi, 2, tproto.data, tproto.len); free(tproto.data);
+        pb_len_field(&graph, 12, vi.data, vi.len); free(vi.data);
+    }
+
+    /* OpSetIdProto: domain="" version=13 */
+    PbBuf opset = {NULL, 0, 0};
+    pb_str_field(&opset, 1, ""); pb_int_field(&opset, 2, 13);
+
+    /* ModelProto: ir_version=1, producer_name=2, producer_version=3, graph=7, opset=8 */
+    pb_int_field(&buf, 1, 6);
+    pb_str_field(&buf, 2, "aether");
+    pb_str_field(&buf, 3, "1.0.0");
+    pb_len_field(&buf, 7, graph.data, graph.len);
+    pb_len_field(&buf, 8, opset.data, opset.len);
+
+    FILE *handle = fopen(resolved, "wb");
+    if (!handle) { fprintf(stderr, "aether: cannot write %s\n", resolved); exit(3); }
+    fwrite(buf.data, 1, buf.len, handle);
+    fclose(handle);
+    free(buf.data); free(graph.data); free(opset.data);
+    free(n1.data); free(n2.data); free(n3.data);
 }
 
 /* -------------------------------------------------------------- planning */

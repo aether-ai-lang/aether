@@ -1,0 +1,11 @@
+use ai.core
+
+# Trains a small classifier and exports it as a standard ONNX protobuf
+# graph (also loadable by onnxruntime / Netron / any ONNX tooling).
+task ExportONNX:
+    dataset = load_data(samples: 2000, features: 32, classes: 4) -> auto_hardware
+    model = classifier(in: 32, classes: 4, hidden: 16) -> optimize(speed: max)
+    train model on dataset(epochs: 3) -> self_heal
+    export model -> "model.onnx"
+    export model -> "model.ae.bin"
+    log("exported model.onnx")

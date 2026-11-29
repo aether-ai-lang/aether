@@ -122,27 +122,6 @@ PARITY_C = r"""
 #include <cblas.h>
 #endif
 
-static void forward(const float *x, const float *w1, const float *b1,
-                    const float *w2, const float *b2, float *probs,
-                    int n, int in, int hid, int out) {
-    for (int i = 0; i < n; i++) {
-        float *h = (float *)malloc((size_t)hid * 4);
-        for (int j = 0; j < hid; j++) {
-            float acc = b1[j];
-#ifdef AETHER_OPENBLAS
-            acc = b1[j] + cblas_sdot(in, x + (size_t)i*in, 1, w1 + (size_t)j, hid);
-#else
-            for (int k = 0; k < in; k++) acc += x[(size_t)i*in+k] * w1[(size_t)k*hid+j];
-#endif
-            h[j] = acc > 0.0f ? acc : 0.0f;
-        }
-        free(h);
-        (void)h;
-        /* re-alloc per row is wasteful; hoisted below in main flow */
-    }
-    /* NOTE: real implementation below in main(); this stub unused */
-}
-
 static void forward_row(const float *x, const float *w1, const float *b1,
                         const float *w2, const float *b2, float *probs,
                         int in, int hid, int out) {
@@ -172,12 +151,10 @@ static void forward_row(const float *x, const float *w1, const float *b1,
     for (int j = 0; j < out; j++) probs[j] /= sum;
 }
 
-static uint32_t read_u32(FILE *f) { uint32_t v; fread(&v, 4, 1, f); return v; }
-
 int main(int argc, char **argv) {
     if (argc < 5) { fprintf(stderr, "usage: parity model.bin input.f32 output.f32 rows\n"); return 2; }
     int rows = atoi(argv[4]);
-    int in = 0, hid = 0, out = 0, dummy = 0, kind = 0, ver = 0;
+    int in = 0, hid = 0, out = 0;
 
     FILE *mf = fopen(argv[1], "rb");
     if (!mf) { fprintf(stderr, "cannot open model\n"); return 3; }

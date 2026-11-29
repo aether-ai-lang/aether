@@ -2,7 +2,7 @@
 
 # ⬡ Aether (`.ae`)
 
-### *A sandboxed, auditable intent compiler — bounded tabular ML pipelines and MCP agent workflows, compiled to standalone C99 binaries.*
+### *A sandboxed, auditable intent compiler — bounded tabular ML pipelines and MCP agent workflows, compiled to standalone C99 binaries. Now with replayable audit traces, ONNX export, and a VS Code language server.*
 
 You declare **what** the AI workload is. Aether decides **how** — and ships as a
 **single standalone binary** that compiles your intent to multi-threaded C99
@@ -15,7 +15,8 @@ machine code: training, inference, HTTP servers, LLM calls, persistent memory.
 ![gpu](https://img.shields.io/badge/GPU-CUDA%20%5BExp.%5D%20%3E%20OpenCL%20%5BExp.%5D%20%3E%20C99%20dispatch-blueviolet)
 ![mcp](https://img.shields.io/badge/MCP-server%20%28stdio%20JSON--RPC%29-9cf)
 ![ci](https://img.shields.io/badge/CI-ubuntu%20%7C%20macos%20%7C%20windows-brightgreen)
-![tests](https://img.shields.io/badge/tests-40%2B-brightgreen)
+![tests](https://img.shields.io/badge/tests-86%20passing-brightgreen)
+![fuzz](https://img.shields.io/badge/fuzz-1000%20seeded%20cases-blue)
 
 **[🌐 Landing Page](https://aether-ai-lang.github.io/aether/) ·
 [📖 Spec](AETHER_SPEC.md) ·
@@ -39,20 +40,58 @@ dist\aether.exe bench examples\train_ai_agent.ae
 No C compiler? Aether auto-falls back to its bundled Python/NumPy backend —
 same language, same semantics, honestly reported.
 
-## 📊 The Benchmark
+## 📊 Reproducible Benchmark
 
-`aether bench examples/train_ai_agent.ae` runs the *identical* workload through
-every implementation (median of 3):
+```powershell
+python benchmarks/reproduce.py
+```
 
-| Implementation | Tokens | Lines | Train | Infer | Total | Speedup | Accuracy |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **aether → C/OpenMP (native)** | **62** | **7** | 179.8 ms | 17.1 ms | 233.1 ms | — | 0.905 (val) |
-| aether → Python/NumPy | 62 | 7 | 362.3 ms | 14.6 ms | 404.8 ms | — | 0.922 (val) |
-| python/numpy (hand-written) | 1,480 | 168 | 332.9 ms | 14.7 ms | 390.6 ms | baseline | 0.908 (val) |
-| pytorch (hand-written) | 937 | 107 | 374.7 ms | 9.7 ms | 400.9 ms | — | 0.902 (val) |
+The harness records the OS, CPU, compiler, Python/NumPy/BLAS versions, fixed
+seed, and thread count. Latest Windows 11 / 16-core Intel / GCC 16.2.0 /
+Python 3.13.14 / NumPy 2.5.5 run (`AETHER_THREADS=4`):
 
-> Directional only: startup and I/O dominate at this scale, and accuracies differ
-> per implementation because each draws its own synthetic dataset.
+| Backend | val_accuracy | val_loss | Train ms | Train/Val split |
+|---|---:|---:|---:|---:|
+| aether → python | 0.6900 | 0.8263 | 79.9 | 8000/2000 |
+| aether → c | 0.6910 | 0.8643 | 57.4 | 8000/2000 |
+
+The same script also feeds byte-identical AEB1 weights and f32 inputs to both
+math stacks:
+
+```text
+max |Δ| = 2.98e-08  (rtol=0.0001, atol=1e-05)  →  PASS
+```
+
+> Timings are machine-specific observations, not a cross-backend speedup claim.
+> Accuracy is measured on the held-out 20% split; backend RNG streams differ.
+
+
+
+## 🔍 Audit Trace & ONNX Export
+
+```powershell
+aether trace examples/train_ai_agent.ae              # deterministic JSON audit trail
+aether run examples/train_ai_agent.ae --trace-out trace.json
+aether run examples/export_onnx.ae --target c         # native C99 → model.onnx
+```
+
+`aether trace` captures every compiler phase, applied `fix_patch`, hardware dispatch,
+held-out validation metrics, memory recalls, and a timing-independent SHA-256 output
+digest. `export model -> "model.onnx"` writes a standard ONNX protobuf graph using
+zero-dependency Python or C99 serialization. Both exports pass the official ONNX
+checker; onnxruntime matches the Aether forward pass bit-exactly in local verification.
+
+## 🔌 VS Code Extension
+
+```powershell
+cd editors/vscode
+npm install && npx vsce package
+code --install-extension aether-lang-1.0.0.vsix
+```
+
+Syntax highlighting, live diagnostics, and **one-click self-healing** via the
+`aether lsp` language server — fix_patch code actions appear inline as you type.
+Set `aether.serverPath` to the absolute path of `aether.py` after installation.
 
 ## 🏗 Architecture
 
@@ -119,7 +158,7 @@ task ServeAI:
 
 | Intent pack | Capabilities |
 |---|---|
-| `ai.core` | tensors, MLPs, classifiers, SGD+self-heal training, streaming inference, AEB1 export |
+| `ai.core` | tensors, MLPs, classifiers, SGD+self-heal training, streaming inference, AEB1 + ONNX export |
 | `data.core` | CSV ingestion, JSON load/save — native C99 file I/O |
 | `agent.core` | loops, persistent memory across executions, LLM-backed `plan()` |
 | `llm.core` **[Experimental]** | OpenAI-compatible chat from raw C99 sockets (WinHTTP/libcurl), mock mode |
@@ -145,9 +184,15 @@ compile / run / spec / bench). **Standalone:** `build_standalone.py` → one bin
 python -m unittest discover -s tests -v
 ```
 
-40+ end-to-end tests across both backends: HTTP inference, memory persistence,
-CSV pipelines, CUDA/OpenCL emission, MCP flows, patch application, control-flow
-semantics. CI runs the suite on Linux, macOS, and Windows.
+86 tests across both backends, including **1,000 seeded fuzz cases** (500 mutated
+`.ae` inputs, 250 malformed CSVs, 250 corrupt AEB1 headers), audit trace, ONNX,
+LSP, capability-sandbox, HTTP inference, memory persistence, CUDA/OpenCL emission,
+MCP flows, and control-flow semantics. CI runs the suite on Linux, macOS, and
+Windows, with an additional ASan/UBSan gate on Ubuntu.
+
+```powershell
+python -m unittest tests.test_fuzz -v  # fuzz suite only
+```
 
 ## License
 

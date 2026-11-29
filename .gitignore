@@ -12,6 +12,11 @@ dist/
 examples/report.json
 examples/llm_report.json
 *.memory.json
+.aether_backup/
+.aether_mcp_test/
+.aether_sandbox_test/
+tests/_adv/
+_dbg_secret.ae
 
 # OS / editor noise
 .DS_Store

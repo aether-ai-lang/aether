@@ -2,7 +2,7 @@
 
 # ⬡ Aether (`.ae`)
 
-### *The First Programming Language Built for AI Agents, Not Human Typists.*
+### *A sandboxed, auditable intent compiler — bounded tabular ML pipelines and MCP agent workflows, compiled to standalone C99 binaries.*
 
 You declare **what** the AI workload is. Aether decides **how** — and ships as a
 **single standalone binary** that compiles your intent to multi-threaded C99
@@ -12,7 +12,7 @@ machine code: training, inference, HTTP servers, LLM calls, persistent memory.
 ![release](https://img.shields.io/badge/release-v1.0.0-critical)
 ![standalone](https://img.shields.io/badge/standalone-aether.exe%20%28zero%20Python%29-critical)
 ![backend](https://img.shields.io/badge/backend-C99%20%2B%20OpenMP%20%2B%20Winsock2-orange)
-![gpu](https://img.shields.io/badge/GPU-CUDA%20%3E%20OpenCL%20%3E%20C99%20dispatch-blueviolet)
+![gpu](https://img.shields.io/badge/GPU-CUDA%20%5BExp.%5D%20%3E%20OpenCL%20%5BExp.%5D%20%3E%20C99%20dispatch-blueviolet)
 ![mcp](https://img.shields.io/badge/MCP-server%20%28stdio%20JSON--RPC%29-9cf)
 ![ci](https://img.shields.io/badge/CI-ubuntu%20%7C%20macos%20%7C%20windows-brightgreen)
 ![tests](https://img.shields.io/badge/tests-40%2B-brightgreen)
@@ -46,12 +46,13 @@ every implementation (median of 3):
 
 | Implementation | Tokens | Lines | Train | Infer | Total | Speedup | Accuracy |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **aether → C/OpenMP (native)** | **62** | **7** | **179.8 ms** | 17.1 ms | **233.1 ms** | **1.68×** | 0.9050 |
-| aether → Python/NumPy | 62 | 7 | 362.3 ms | 14.6 ms | 404.8 ms | 0.96× | 0.9218 |
-| python/numpy (hand-written) | 1,480 | 168 | 332.9 ms | 14.7 ms | 390.6 ms | 1.00× | 0.9077 |
-| pytorch (hand-written) | 937 | 107 | 374.7 ms | 9.7 ms | 400.9 ms | 0.97× | 0.9024 |
+| **aether → C/OpenMP (native)** | **62** | **7** | 179.8 ms | 17.1 ms | 233.1 ms | — | 0.905 (val) |
+| aether → Python/NumPy | 62 | 7 | 362.3 ms | 14.6 ms | 404.8 ms | — | 0.922 (val) |
+| python/numpy (hand-written) | 1,480 | 168 | 332.9 ms | 14.7 ms | 390.6 ms | baseline | 0.908 (val) |
+| pytorch (hand-written) | 937 | 107 | 374.7 ms | 9.7 ms | 400.9 ms | — | 0.902 (val) |
 
-> **96% fewer AI tokens · 1.68× faster than hand-written NumPy · 7 lines vs 168.**
+> Directional only: startup and I/O dominate at this scale, and accuracies differ
+> per implementation because each draws its own synthetic dataset.
 
 ## 🏗 Architecture
 
@@ -121,11 +122,11 @@ task ServeAI:
 | `ai.core` | tensors, MLPs, classifiers, SGD+self-heal training, streaming inference, AEB1 export |
 | `data.core` | CSV ingestion, JSON load/save — native C99 file I/O |
 | `agent.core` | loops, persistent memory across executions, LLM-backed `plan()` |
-| `llm.core` | OpenAI-compatible chat from raw C99 sockets (WinHTTP/libcurl), mock mode |
+| `llm.core` **[Experimental]** | OpenAI-compatible chat from raw C99 sockets (WinHTTP/libcurl), mock mode |
 | `web.core` | model-as-JSON-API servers, bearer auth, 1 MiB body limit |
 | `sys.core` | file read/write, JSON field loading — machine-speed glue |
 
-**Backends:** `--target=cuda` (training kernels) → `opencl` (runtime ICD) →
+**Backends:** `--target=cuda` **[Experimental]** (training kernels) → `--target=opencl` **[Experimental]** (runtime ICD) →
 `c` (OpenMP/AVX-512/OpenBLAS) → `python` — auto-dispatched, honestly reported.
 **Agents:** `aether mcp` speaks the Model Context Protocol (check / self-heal /
 compile / run / spec / bench). **Standalone:** `build_standalone.py` → one binary.

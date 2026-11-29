@@ -88,7 +88,7 @@
 
 <header class="wrap">
   <h1>⬡ Aether <span class="ae">(.ae)</span></h1>
-  <p class="tag">The First Programming Language Built for AI Agents, Not Human Typists.</p>
+  <p class="tag">A sandboxed, auditable intent compiler for AI agents.</p>
   <div class="badges">
     <span class="badge">v<b>1.0.0</b></span>
     <span class="badge">compiles to <b>C99 + OpenMP</b></span>
@@ -105,8 +105,8 @@
 
 <section class="wrap">
   <div class="metrics">
-    <div class="metric"><div class="big">96%</div><div class="label">fewer AI tokens than hand-written Python</div></div>
-    <div class="metric"><div class="big">1.68×</div><div class="label">faster than hand-written NumPy</div></div>
+    <div class="metric"><div class="big">C99</div><div class="label">standalone machine-code backends</div></div>
+    <div class="metric"><div class="big">MCP</div><div class="label">agent-native tool server built in</div></div>
     <div class="metric"><div class="big">7 → 168</div><div class="label">lines of .ae vs lines of Python</div></div>
     <div class="metric"><div class="big">0.09ms</div><div class="label">native C99 inference per request</div></div>
   </div>
@@ -133,7 +133,7 @@
     <div>
       <div class="card" style="margin-bottom: 18px;">
         <h3>You declare. It compiles.</h3>
-        <p>Aether lowers your intent graph to standalone, multi-threaded <b>C99</b> — fused kernels, adaptive BLAS threading, HTTP servers, LLM clients — then invokes gcc/clang/MSVC. The binary that runs is machine code. No interpreter ships with your agent.</p>
+        <p>Aether lowers your intent graph to standalone, multi-threaded <b>C99</b> <i>[llm.core, OpenCL and CUDA training are experimental]</i> — fused kernels, adaptive BLAS threading, HTTP servers, LLM clients — then invokes gcc/clang/MSVC. The binary that runs is machine code. No interpreter ships with your agent.</p>
       </div>
       <div class="card">
         <h3>Errors are contracts, not crashes.</h3>

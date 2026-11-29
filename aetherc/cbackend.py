@@ -233,6 +233,13 @@ static void ae_send_all(ae_socket_t fd, const char *buf, size_t len) {
 
 #define AE_VERSION "1.0.0"
 #define AE_MAX_BODY (1024 * 1024)  /* 1 MiB request-body hard limit */
+#define AE_MAX_MODEL_DIM 65536u    /* per-dimension cap for AEB1 models */
+#define AE_MAX_MODEL_DIMS \
+    ((uint64_t)AE_MAX_MODEL_DIM * AE_MAX_MODEL_DIM)
+#define AE_MAX_MODEL_BYTES (256ULL * 1024 * 1024)  /* 256 MiB weight cap */
+#define AE_MODEL_HEADER_BYTES 32u                  /* AEB1 fixed header */
+#define AE_MAX_CSV_ROWS 1000000LL                  /* load_csv row cap */
+#define AE_MAX_CSV_COLS 4096                       /* load_csv column cap */
 #define AE_SOURCE "__SOURCE__"
 
 static int ae_events = 0;
@@ -594,6 +601,40 @@ static void ae_evaluate(const Model *m, const Dataset *d, double *accuracy, doub
     *loss = total_loss / (double)d->samples;
 }
 
+/* Held-out evaluation over an explicit index subset (validation partition). */
+static void ae_evaluate_indices(const Model *m, const Dataset *d, const int *idx,
+                                long long count, double *accuracy, double *loss) {
+    int batch = 512;
+    if (batch > count) batch = (int)count;
+    float *xb = ae_falloc((size_t)batch * m->in_dim);
+    float *hidden = ae_falloc((size_t)batch * m->hidden);
+    float *logits = ae_falloc((size_t)batch * m->out_dim);
+    long long correct = 0;
+    double total_loss = 0.0;
+    for (long long start = 0; start < count; start += batch) {
+        int n = (int)(count - start < batch ? count - start : batch);
+        for (int i = 0; i < n; i++) {
+            int row = idx[start + i];
+            memcpy(xb + (size_t)i * m->in_dim, d->x + (size_t)row * m->in_dim,
+                   sizeof(float) * (size_t)m->in_dim);
+        }
+        ae_forward(m, xb, n, hidden, logits);
+        ae_softmax(logits, n, m->out_dim);
+        for (int i = 0; i < n; i++) {
+            float *row = logits + (size_t)i * m->out_dim;
+            int label = d->y[idx[start + i]];
+            total_loss += -log((double)row[label] + 1e-9);
+            int best = 0;
+            for (int j = 1; j < m->out_dim; j++) if (row[j] > row[best]) best = j;
+            if (best == label) correct++;
+        }
+    }
+    free(hidden);
+    free(logits);
+    *accuracy = (double)correct / (double)count;
+    *loss = total_loss / (double)count;
+}
+
 static void ae_copy_weights(const Model *m, float *w1, float *b1, float *w2, float *b2) {
     memcpy(w1, m->w1, sizeof(float) * (size_t)m->in_dim * m->hidden);
     memcpy(b1, m->b1, sizeof(float) * (size_t)m->hidden);
@@ -629,21 +670,37 @@ static double ae_train(Model *m, Dataset *d, int epochs, int batch, float learni
     int *order = (int *)ae_alloc((size_t)d->samples * sizeof(int));
     int *label = (int *)ae_alloc((size_t)batch * sizeof(int));
 
+    /* Honest held-out validation: deterministic 80/20 split. `accuracy`
+     * reports validation accuracy on the 20% holdout, never training data. */
+    long long train_count = (long long)d->samples * 8 / 10;
+    long long val_count = (long long)d->samples - train_count;
+    if (train_count < 1) { train_count = 1; val_count = d->samples - 1; }
+    if (val_count < 1) { val_count = 1; train_count = d->samples - 1; }
+    int *train_idx = (int *)ae_alloc((size_t)train_count * sizeof(int));
+    int *val_idx = (int *)ae_alloc((size_t)val_count * sizeof(int));
+    for (long long i = 0; i < d->samples; i++) order[i] = (int)i;
+    for (long long i = d->samples - 1; i > 0; i--) {
+        long long j = (long long)(ae_next() % (uint64_t)(i + 1));
+        int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+    }
+    for (long long i = 0; i < train_count; i++) train_idx[i] = order[i];
+    for (long long i = 0; i < val_count; i++) val_idx[i] = order[train_count + i];
+
     float lr = learning_rate;
     int heals = 0, steps = 0;
     double best_loss = 1e300, best_accuracy = 0.0;
 
-    ae_event("{\"event\":\"train_start\",\"epochs\":%d,\"samples\":%d,\"features\":%d,\"classes\":%d,\"batch\":%d,\"lr\":%.6g,\"optimizer\":\"sgd+momentum\",\"backend\":\"c\"}",
-             epochs, d->samples, d->features, d->classes, batch, lr);
-    ae_human("  [train] %d epochs | %d samples | batch %d | sgd+momentum lr=%.3g | self_heal",
-             epochs, d->samples, batch, lr);
+    ae_event("{\"event\":\"train_start\",\"epochs\":%d,\"samples\":%d,\"train_samples\":%lld,\"val_samples\":%lld,\"features\":%d,\"classes\":%d,\"batch\":%d,\"lr\":%.6g,\"optimizer\":\"sgd+momentum\",\"validation\":\"held-out 80/20\",\"backend\":\"c\"}",
+             epochs, d->samples, train_count, val_count, d->features, d->classes, batch, lr);
+    ae_human("  [train] %d epochs | %d train / %d val samples | batch %d | sgd+momentum lr=%.3g | self_heal",
+             epochs, (int)train_count, (int)val_count, batch, lr);
 
     double train_started = ae_now_ms();
     for (int epoch = 0; epoch < epochs; epoch++) {
         double epoch_started = ae_now_ms();
-        for (int i = 0; i < d->samples; i++) order[i] = i;
-        for (int i = d->samples - 1; i > 0; i--) {
-            int j = (int)(ae_next() % (uint64_t)(i + 1));
+        for (long long i = 0; i < train_count; i++) order[i] = (int)i;
+        for (long long i = train_count - 1; i > 0; i--) {
+            long long j = (long long)(ae_next() % (uint64_t)(i + 1));
             int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
         }
 
@@ -651,10 +708,10 @@ static double ae_train(Model *m, Dataset *d, int epochs, int batch, float learni
         long long seen = 0;
         int heals_epoch = 0;
 
-        for (int start = 0; start < d->samples; start += batch) {
-            int n = d->samples - start < batch ? d->samples - start : batch;
+        for (long long start = 0; start < train_count; start += batch) {
+            int n = (int)(train_count - start < batch ? train_count - start : batch);
             for (int i = 0; i < n; i++) {
-                int row = order[start + i];
+                int row = train_idx[order[start + i]];
                 memcpy(xb + (size_t)i * in, d->x + (size_t)row * in, sizeof(float) * (size_t)in);
                 label[i] = d->y[row];
             }
@@ -716,7 +773,7 @@ static double ae_train(Model *m, Dataset *d, int epochs, int batch, float learni
         }
 
         double accuracy = 0.0, validation_loss = 0.0;
-        ae_evaluate(m, d, &accuracy, &validation_loss);
+        ae_evaluate_indices(m, d, val_idx, val_count, &accuracy, &validation_loss);
         double mean_loss = seen ? loss_sum / (double)seen : 0.0;
         int diverged = !isfinite(validation_loss) || (epoch > 0 && validation_loss > best_loss * 4.0 + 1e-6);
         if (diverged) {
@@ -724,7 +781,7 @@ static double ae_train(Model *m, Dataset *d, int epochs, int batch, float learni
             lr = lr * 0.5f > 1e-4f ? lr * 0.5f : 1e-4f;
             heals++;
             heals_epoch++;
-            ae_evaluate(m, d, &accuracy, &validation_loss);
+            ae_evaluate_indices(m, d, val_idx, val_count, &accuracy, &validation_loss);
             mean_loss = validation_loss;
             ae_event("{\"event\":\"heal\",\"stage\":\"epoch\",\"epoch\":%d,\"reason\":\"loss diverged; restored best weights\",\"lr\":%.6g,\"backend\":\"c\"}",
                      epoch + 1, lr);
@@ -750,8 +807,8 @@ static double ae_train(Model *m, Dataset *d, int epochs, int batch, float learni
     *accuracy_out = best_accuracy;
     double throughput = elapsed > 0.0 ? (double)d->samples * epochs / (elapsed / 1000.0) : 0.0;
 
-    ae_event("{\"event\":\"train_done\",\"epochs\":%d,\"samples\":%d,\"ms\":%.6f,\"accuracy\":%.6f,\"loss\":%.6g,\"heals\":%d,\"steps\":%d,\"lr\":%.6g,\"samples_per_s\":%.6f,\"backend\":\"c\"}",
-             epochs, d->samples, elapsed, ae_finite(best_accuracy), ae_finite(best_loss), heals, steps, ae_finite(lr), throughput);
+    ae_event("{\"event\":\"train_done\",\"epochs\":%d,\"samples\":%d,\"train_samples\":%lld,\"val_samples\":%lld,\"val_accuracy\":%.6f,\"ms\":%.6f,\"accuracy\":%.6f,\"loss\":%.6g,\"heals\":%d,\"steps\":%d,\"lr\":%.6g,\"samples_per_s\":%.6f,\"validation\":\"held-out 80/20\",\"backend\":\"c\"}",
+             epochs, d->samples, train_count, val_count, ae_finite(best_accuracy), elapsed, ae_finite(best_accuracy), ae_finite(best_loss), heals, steps, ae_finite(lr), throughput);
     ae_human("  [trained] acc %.4f | loss %.4f | %d epochs | %d steps | %d heal(s) | %.1f ms | %.0f samples/s",
              ae_finite(best_accuracy), ae_finite(best_loss), epochs, steps, heals, elapsed, throughput);
 
@@ -1011,6 +1068,65 @@ static void ae_emit_stream(StreamResult value) {
 }
 
 /* ---------------------------------------------------------------- data.core */
+/* ------------------------------------------------------ data.core (v0.5+)
+ * Bounded, RFC-4180-aware CSV ingestion: hard caps on rows/columns, quoted
+ * fields with embedded commas and "" escapes, explicit line-numbered errors
+ * for NaN / malformed numbers. Never trusts header or field counts. */
+static int ae_csv_split(char *line, char **cells, int max_cells) {
+    /* In-place RFC-4180 field splitter: quoted fields may contain commas and
+     * escaped double-quotes ("" -> "). Cells point into the mutated buffer. */
+    int ncells = 0;
+    char *p = line;
+    char *field = line;
+    char *w = line;
+    int in_quotes = 0;
+    while (*p) {
+        if (in_quotes) {
+            if (*p == '"') {
+                if (p[1] == '"') { *w++ = '"'; p += 2; }
+                else { in_quotes = 0; p++; }
+            } else {
+                *w++ = *p++;
+            }
+        } else if (*p == '"') {
+            in_quotes = 1;
+            p++;
+        } else if (*p == ',') {
+            if (ncells >= max_cells) return -1;
+            *w++ = 0;
+            cells[ncells++] = field;
+            field = w;
+            p++;
+        } else {
+            *w++ = *p++;
+        }
+    }
+    *w = 0;
+    if (in_quotes) return -1;  /* unterminated quoted field */
+    if (ncells >= max_cells) return -1;
+    cells[ncells++] = field;
+    return ncells;
+}
+
+static int ae_parse_feature(const char *text, float *out, long long line_no,
+                            const char *resolved, int column) {
+    char *end = NULL;
+    float value = strtof(text, &end);
+    if (end == text) {
+        fprintf(stderr, "aether: %s line %lld: column %d is not a number (got '%s')\n",
+                resolved, line_no, column + 1, text);
+        return 0;
+    }
+    if (!isfinite(value)) {
+        fprintf(stderr, "aether: %s line %lld: column %d is NaN/infinity Ã¢â‚¬â€ "
+                        "malformed numeric data\n",
+                resolved, line_no, column + 1);
+        return 0;
+    }
+    *out = value;
+    return 1;
+}
+
 static Dataset ae_load_csv(const char *path, const char *target_col) {
     char resolved[1200];
     ae_resolve_path(path, resolved, sizeof(resolved));
@@ -1020,95 +1136,89 @@ static Dataset ae_load_csv(const char *path, const char *target_col) {
         exit(3);
     }
 
-    char line[65536];
-    if (!fgets(line, sizeof(line), handle)) {
+    static char header[65536];
+    if (!fgets(header, sizeof(header), handle)) {
         fprintf(stderr, "aether: %s is empty\n", resolved);
         exit(3);
     }
-    /* header: split on commas, locate the target column */
-    char columns[512][64];
-    int column_count = 0;
-    char *cursor = line;
-    while (*cursor) {
-        char *comma = strchr(cursor, ',');
-        size_t span = comma ? (size_t)(comma - cursor) : strlen(cursor);
-        if (span > 0 && cursor[span - 1] == '\n') span--;
-        if (span > 0 && cursor[span - 1] == '\r') span--;
-        if (span >= 64) span = 63;
-        memcpy(columns[column_count], cursor, span);
-        columns[column_count][span] = 0;
-        column_count++;
-        if (!comma) break;
-        cursor = comma + 1;
+    size_t header_len = strlen(header);
+    while (header_len && (header[header_len - 1] == '\n' || header[header_len - 1] == '\r')) {
+        header[--header_len] = 0;
+    }
+    char *cells[AE_MAX_CSV_COLS + 2];
+    int column_count = ae_csv_split(header, cells, AE_MAX_CSV_COLS + 2);
+    if (column_count < 2) {
+        fprintf(stderr, "aether: %s header has %d columns; need at least 2\n",
+                resolved, column_count);
+        exit(3);
     }
     int target_index = -1;
     for (int i = 0; i < column_count; i++) {
-        if (strcmp(columns[i], target_col) == 0) target_index = i;
+        if (strcmp(cells[i], target_col) == 0) target_index = i;
     }
     if (target_index < 0) {
-        fprintf(stderr, "aether: target column '%s' not in %s header\n", target_col, resolved);
+        fprintf(stderr, "aether: target column '%s' not in %s header (%d columns)\n",
+                target_col, resolved, column_count);
         exit(3);
     }
     int features = column_count - 1;
-    if (features < 1 || features > 4096) {
-        fprintf(stderr, "aether: %s has an unsupported feature count (%d)\n", resolved, features);
+    if (features < 1 || features > AE_MAX_CSV_COLS) {
+        fprintf(stderr, "aether: %s has an unsupported feature count (%d)\n",
+                resolved, features);
         exit(3);
     }
 
-    size_t capacity = 1024;
-    long long rows = 0;
-    float *x = ae_falloc(capacity * (size_t)features);
-    int *labels = (int *)ae_alloc(capacity * sizeof(int));
-    char label_names[256][64];
-    int label_count = 0;
-    int feature_order[4096];
+    int feature_order[AE_MAX_CSV_COLS];
     int f = 0;
     for (int i = 0; i < column_count; i++) {
         if (i != target_index) feature_order[f++] = i;
     }
 
+    size_t capacity = 1024;
+    long long rows = 0;
+    float *x = ae_falloc((size_t)capacity * features);
+    int *labels = (int *)ae_alloc((size_t)capacity * sizeof(int));
+    char label_names[256][64];
+    int label_count = 0;
+    static char line[65536];
+
     while (fgets(line, sizeof(line), handle)) {
         size_t len = strlen(line);
         while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
-        int blank = 1;
-        for (size_t i = 0; i < len; i++) {
-            if (line[i] != ' ' && line[i] != ',') { blank = 0; break; }
+        long long line_no = rows + 2;
+        int ncells = ae_csv_split(line, cells, AE_MAX_CSV_COLS + 2);
+        if (ncells != column_count) {
+            fprintf(stderr, "aether: %s line %lld has %d cells, expected %d\n",
+                    resolved, line_no, ncells, column_count);
+            exit(3);
         }
-        if (blank) continue;
 
+        if (rows >= AE_MAX_CSV_ROWS) {
+            fprintf(stderr, "aether: %s exceeds the %lld-row limit at line %lld\n",
+                    resolved, AE_MAX_CSV_ROWS, line_no);
+            exit(3);
+        }
         if ((size_t)rows >= capacity) {
             capacity *= 2;
+            if (capacity > (size_t)AE_MAX_CSV_ROWS) capacity = (size_t)AE_MAX_CSV_ROWS;
             x = (float *)realloc(x, capacity * (size_t)features * sizeof(float));
             labels = (int *)realloc(labels, capacity * sizeof(int));
             if (!x || !labels) { fprintf(stderr, "aether: out of memory\n"); exit(3); }
         }
 
-        char *cells[512];
-        int cell_count = 0;
-        cursor = line;
-        while (*cursor && cell_count < 512) {
-            cells[cell_count++] = cursor;
-            char *comma = strchr(cursor, ',');
-            if (!comma) break;
-            *comma = 0;
-            cursor = comma + 1;
-        }
-        if (cell_count != column_count) {
-            fprintf(stderr, "aether: %s line %lld has %d cells, expected %d\n",
-                    resolved, rows + 2, cell_count, column_count);
-            exit(3);
-        }
-
         float *row = x + (size_t)rows * features;
         for (int i = 0; i < features; i++) {
-            row[i] = strtof(cells[feature_order[i]], NULL);
+            if (!ae_parse_feature(cells[feature_order[i]], &row[i], line_no,
+                                  resolved, feature_order[i])) {
+                exit(3);
+            }
         }
 
         char *label_text = cells[target_index];
         char *end = NULL;
         float numeric = strtof(label_text, &end);
         int label;
-        if (end != label_text && *end == 0) {
+        if (end != label_text && *end == 0 && isfinite(numeric)) {
             label = (int)numeric;
         } else {
             label = -1;
@@ -1129,15 +1239,15 @@ static Dataset ae_load_csv(const char *path, const char *target_col) {
     }
     fclose(handle);
 
+    if (rows < 1) {
+        fprintf(stderr, "aether: %s has no data rows\n", resolved);
+        exit(3);
+    }
     int classes = 2;
     for (long long i = 0; i < rows; i++) {
         if (labels[i] + 1 > classes) classes = labels[i] + 1;
     }
     if (label_count > 0) classes = label_count;
-    if (rows < 1) {
-        fprintf(stderr, "aether: %s has no data rows\n", resolved);
-        exit(3);
-    }
 
     Dataset d;
     d.samples = (int)rows;
@@ -1234,35 +1344,61 @@ static void ae_memory_load(const char *path) {
     fclose(handle);
     buffer[got] = 0;
 
+    /* Corrupt state must fail loudly, never silently reset. */
     char *cursor = buffer;
+    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r') cursor++;
+    if (got == 0) return;  /* fresh file */
+    if (*cursor != '{') {
+        fprintf(stderr, "aether: agent memory %s is corrupt JSON (expected object)\n", resolved);
+        exit(3);
+    }
+    char *last = buffer + strlen(buffer) - 1;
+    while (last > cursor && (*last == ' ' || *last == '\t' || *last == '\n' || *last == '\r')) last--;
+    if (*last != '}') {
+        fprintf(stderr, "aether: agent memory %s is corrupt JSON (truncated object)\n", resolved);
+        exit(3);
+    }
+
     while (*cursor && ae_mem_count < 256) {
         char *quote = strchr(cursor, '"');
         if (!quote) break;
         char *key_start = quote + 1;
         char *key_end = strchr(key_start, '"');
-        if (!key_end) break;
+        if (!key_end) {
+            fprintf(stderr, "aether: agent memory %s is corrupt JSON (unterminated key)\n", resolved);
+            exit(3);
+        }
         size_t key_len = (size_t)(key_end - key_start);
         if (key_len >= 64) key_len = 63;
         char *colon = strchr(key_end + 1, ':');
-        if (!colon) break;
+        if (!colon) {
+            fprintf(stderr, "aether: agent memory %s is corrupt JSON (missing value)\n", resolved);
+            exit(3);
+        }
         char *value_end = NULL;
         double value = strtod(colon + 1, &value_end);
-        if (value_end != colon + 1) {
-            AeMem *slot = &ae_mem[ae_mem_count++];
-            memcpy(slot->key, key_start, key_len);
-            slot->key[key_len] = 0;
-            slot->value = value;
+        if (value_end == colon + 1) {
+            fprintf(stderr, "aether: agent memory %s is corrupt JSON (non-numeric value)\n", resolved);
+            exit(3);
         }
+        AeMem *slot = &ae_mem[ae_mem_count++];
+        memcpy(slot->key, key_start, key_len);
+        slot->key[key_len] = 0;
+        slot->value = value;
         cursor = key_end + 1;
     }
 }
 
 static void ae_memory_save(const char *path) {
+    /* Atomic publish: write <file>.tmp, flush, then rename over the state
+     * file so readers never observe a half-written store. */
     char resolved[1200];
+    char tmp[1264];
     ae_resolve_path(path, resolved, sizeof(resolved));
-    FILE *handle = fopen(resolved, "wb");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", resolved);
+    FILE *handle = fopen(tmp, "wb");
     if (!handle) {
-        fprintf(stderr, "aether: cannot write memory %s\n", resolved);
+        fprintf(stderr, "aether: cannot write memory %s\n", tmp);
         exit(3);
     }
     fputs("{\n", handle);
@@ -1273,7 +1409,19 @@ static void ae_memory_save(const char *path) {
                 i + 1 < ae_mem_count ? "," : "");
     }
     fputs("}\n", handle);
+    fflush(handle);
     fclose(handle);
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, resolved, MOVEFILE_REPLACE_EXISTING)) {
+        fprintf(stderr, "aether: atomic memory replace failed for %s\n", resolved);
+        exit(3);
+    }
+#else
+    if (rename(tmp, resolved) != 0) {
+        fprintf(stderr, "aether: atomic memory replace failed for %s\n", resolved);
+        exit(3);
+    }
+#endif
 }
 
 static double ae_memory_recall(const char *key, double default_value, const char *path) {
@@ -1909,16 +2057,55 @@ static Model ae_model_load(const char *path) {
         exit(3);
     }
 
+    /* P0 hardening: dimension caps, overflow-safe totals, 256 MiB weight cap,
+     * and exact file-size verification BEFORE any allocation or weight read. */
+    uint64_t in = header[3], hidden = header[4], out = header[5];
+    if (!in || !hidden || !out ||
+        in > AE_MAX_MODEL_DIM || hidden > AE_MAX_MODEL_DIM || out > AE_MAX_MODEL_DIM) {
+        fprintf(stderr, "aether: %s has out-of-range dimensions (%llu, %llu, %llu); "
+                        "each must be 1..%u\n",
+                resolved, (unsigned long long)in, (unsigned long long)hidden,
+                (unsigned long long)out, AE_MAX_MODEL_DIM);
+        exit(3);
+    }
+    if (in > AE_MAX_MODEL_DIMS / hidden || hidden > AE_MAX_MODEL_DIMS / out) {
+        fprintf(stderr, "aether: %s dimensions overflow the allocation model\n", resolved);
+        exit(3);
+    }
+    uint64_t total_floats = in * hidden + hidden + hidden * out + out;
+    if (total_floats > AE_MAX_MODEL_BYTES / sizeof(float)) {
+        fprintf(stderr, "aether: %s weights exceed the %llu MiB cap\n",
+                resolved, (unsigned long long)(AE_MAX_MODEL_BYTES / (1024 * 1024)));
+        exit(3);
+    }
+    long expected_bytes = (long)(AE_MODEL_HEADER_BYTES + total_floats * sizeof(float));
+    if (fseek(handle, 0, SEEK_END) != 0) {
+        fprintf(stderr, "aether: cannot seek %s\n", resolved);
+        exit(3);
+    }
+    long actual_bytes = ftell(handle);
+    if (actual_bytes != expected_bytes) {
+        fprintf(stderr, "aether: %s size mismatch: expected %ld bytes for "
+                        "%llu-%llu-%llu weights, found %ld (truncated or corrupt)\n",
+                resolved, expected_bytes, (unsigned long long)in,
+                (unsigned long long)hidden, (unsigned long long)out, actual_bytes);
+        exit(3);
+    }
+    if (fseek(handle, AE_MODEL_HEADER_BYTES, SEEK_SET) != 0) {
+        fprintf(stderr, "aether: cannot seek %s\n", resolved);
+        exit(3);
+    }
+
     Model m;
     memset(&m, 0, sizeof(m));
     m.kind = (int)header[2];
-    m.in_dim = (int)header[3];
-    m.hidden = (int)header[4];
-    m.out_dim = (int)header[5];
+    m.in_dim = (int)in;
+    m.hidden = (int)hidden;
+    m.out_dim = (int)out;
     m.classes = m.kind ? (int)header[6] : 0;
     m.trained = 1;
-    size_t nw1 = (size_t)m.in_dim * m.hidden, nb1 = (size_t)m.hidden;
-    size_t nw2 = (size_t)m.hidden * m.out_dim, nb2 = (size_t)m.out_dim;
+    size_t nw1 = (size_t)in * hidden, nb1 = (size_t)hidden;
+    size_t nw2 = (size_t)hidden * out, nb2 = (size_t)out;
     m.w1 = ae_falloc(nw1);
     m.b1 = ae_falloc(nb1);
     m.w2 = ae_falloc(nw2);

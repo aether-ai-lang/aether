@@ -12,8 +12,11 @@ Content-Length framing is auto-detected for older clients.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .bootstrap import entry_command, resource
@@ -30,6 +33,32 @@ SPEC = resource("AETHER_SPEC.md")
 SERVER_INFO = {"name": "aether", "version": AETHER_VERSION}
 
 
+class SandboxViolation(Exception):
+    """A requested path escapes the MCP workspace root."""
+
+
+# Workspace root: the directory the server was started in. Every file path a
+# client passes must realpath-resolve inside it — `..` walks and symlink
+# escapes are rejected before any read or write.
+WORKSPACE = Path(os.getcwd()).resolve()
+
+
+def _confine(path_value: str) -> Path:
+    candidate = Path(path_value)
+    if not candidate.is_absolute():
+        candidate = WORKSPACE / candidate
+    real = Path(os.path.realpath(candidate))
+    workspace_str = str(WORKSPACE)
+    real_str = str(real)
+    if os.name == "nt":
+        workspace_str, real_str = workspace_str.lower(), real_str.lower()
+    if real_str != workspace_str and not real_str.startswith(workspace_str + os.sep):
+        raise SandboxViolation(
+            f"path escapes the workspace root: {path_value} -> {real}"
+        )
+    return real
+
+
 # ----------------------------------------------------------------- tool impls
 def _analyze_file(path: str) -> tuple[object, dict]:
     result = analyze(Path(path))
@@ -41,7 +70,11 @@ def tool_check(args: dict) -> dict:
     file = args.get("file")
     if not file:
         return _error_result("missing required argument: file")
-    _, payload = _analyze_file(str(file))
+    try:
+        confined = _confine(str(file))
+    except SandboxViolation as exc:
+        return _error_result(f"sandbox violation: {exc}")
+    _, payload = _analyze_file(str(confined))
     return _text_result(json.dumps(payload, indent=2))
 
 
@@ -50,7 +83,10 @@ def tool_fix(args: dict) -> dict:
     if not file:
         return _error_result("missing required argument: file")
     apply = bool(args.get("apply", True))
-    path = Path(file)
+    try:
+        path = _confine(str(file))
+    except SandboxViolation as exc:
+        return _error_result(f"sandbox violation: {exc}")
     result, payload = _analyze_file(str(path))
     patch = payload.get("fix_patch")
     response: dict = {
@@ -66,6 +102,13 @@ def tool_fix(args: dict) -> dict:
         if patched is None:
             response["error"] = "patch does not apply cleanly (source may have changed)"
             return _text_result(json.dumps(response, indent=2), is_error=True)
+        # Timestamped backup before any modification (inside the workspace).
+        backup_dir = WORKSPACE / ".aether_backup"
+        backup_dir.mkdir(exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = backup_dir / f"{path.name}.{stamp}.ae"
+        shutil.copy2(path, backup)
+        response["backup"] = str(backup)
         path.write_text(patched, encoding="utf-8", newline="\n")
         response["applied"] = True
         _, after = _analyze_file(str(path))
@@ -81,7 +124,10 @@ def tool_compile(args: dict) -> dict:
     if not file:
         return _error_result("missing required argument: file")
     target = args.get("target") or "auto"
-    path = Path(file)
+    try:
+        path = _confine(str(file))
+    except SandboxViolation as exc:
+        return _error_result(f"sandbox violation: {exc}")
     result, payload = _analyze_file(str(path))
     if payload.get("status") == "error":
         return _text_result(json.dumps(payload, indent=2), is_error=True)
@@ -135,7 +181,11 @@ def tool_run(args: dict) -> dict:
     file = args.get("file")
     if not file:
         return _error_result("missing required argument: file")
-    command = entry_command("run", str(file), "--json")
+    try:
+        confined = _confine(str(file))
+    except SandboxViolation as exc:
+        return _error_result(f"sandbox violation: {exc}")
+    command = entry_command("run", str(confined), "--json")
     if args.get("task"):
         command += ["--task", str(args["task"])]
     if args.get("target"):
@@ -186,9 +236,13 @@ def tool_bench(args: dict) -> dict:
     file = args.get("file")
     if not file:
         return _error_result("missing required argument: file")
+    try:
+        confined = _confine(str(file))
+    except SandboxViolation as exc:
+        return _error_result(f"sandbox violation: {exc}")
     command = entry_command(
         "bench",
-        str(file),
+        str(confined),
         "--json",
         "--repeat",
         str(int(args.get("repeat", 1))),

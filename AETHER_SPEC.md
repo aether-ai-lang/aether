@@ -87,7 +87,7 @@ aether install ../shared/tools.ae   # local dirs or single .ae files also work
 
 - `aether init <name>` — creates `aether.toml` (name/version/entry), `src/main.ae`,
   `README.md`, `.gitignore`, and `.aether_packages/`.
-- `aether install <source>` — installs into `.aether_packages/<name>/` from a git
+- `aether install <source>` **[Experimental for remote git URLs]** — installs into `.aether_packages/<name>/` from a git
   URL (`git clone --depth 1`), a local directory of `.ae` modules, or a single
   `.ae` file.
 - `use pkg.<name>` — resolves against `.aether_packages/` near the source file;
@@ -219,7 +219,7 @@ format is produced by the C and Python backends.
 - `train` binds **`accuracy`** (float): the best validation accuracy so far —
   the natural `while accuracy < 0.9 max_iters(5):` convergence loop.
 
-### `llm.core` (v0.7)
+### `llm.core` [Experimental] (v0.7)
 
 `ask llm(prompt) -> model("name")` sends `{"model": name, "messages":
 [{"role": "user", "content": prompt}]}` to an OpenAI-compatible endpoint and returns
@@ -338,7 +338,7 @@ task RealDataPipeline:
     save_json(results, "report.json")
 ```
 
-### GPU dispatch (`auto_hardware` in v0.5)
+### GPU dispatch & CUDA training kernels [Experimental]
 
 At compile time Aether probes display/discrete GPUs (`wmic`, `nvidia-smi -L`) and
 the CUDA toolkit (`nvcc`). Dispatch order for `--target auto`:

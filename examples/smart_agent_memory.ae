@@ -10,7 +10,7 @@ task SmartAgent:
     log mean(probe)
     let prev = recall("best_acc", default: 0.0)
     log prev
-    while accuracy < prev + 0.03 max_iters(4):
+    while accuracy < prev + 0.05 max_iters(4):
         train model on dataset(epochs: 2) -> self_heal
     if accuracy > prev:
         log "improved"

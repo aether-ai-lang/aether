@@ -88,18 +88,20 @@ class StreamResult:
 class TrainingResult:
     epochs: int
     samples: int
-    accuracy: float
-    loss: float
+    accuracy: float  # held-out validation accuracy (best epoch)
+    loss: float  # held-out validation loss (best epoch)
     elapsed_ms: float
     heals: int
     steps: int
     lr: float
+    train_samples: int = 0
+    val_samples: int = 0
 
     @property
     def samples_per_s(self) -> float:
         if self.elapsed_ms <= 0:
             return 0.0
-        return self.samples * self.epochs / (self.elapsed_ms / 1000.0)
+        return self.train_samples * self.epochs / (self.elapsed_ms / 1000.0) if self.train_samples else self.samples * self.epochs / (self.elapsed_ms / 1000.0)
 
 
 def detect_device() -> dict:
@@ -532,19 +534,29 @@ class Runtime:
         return logits
 
     def _evaluate(
-        self, model: Model, dataset: Dataset, batch_size: int = 512
+        self,
+        model: Model,
+        dataset: Dataset | np.ndarray,
+        targets: np.ndarray | None = None,
+        batch_size: int = 512,
     ) -> tuple[float, float]:
+        """Accuracy/loss over a dataset or an explicit (X, y) holdout split."""
+        if isinstance(dataset, Dataset):
+            X, y = dataset.X, dataset.y
+        else:
+            X, y = dataset, targets
         correct = 0
         loss_sum = 0.0
-        for start in range(0, dataset.samples, batch_size):
-            x = dataset.X[start : start + batch_size]
-            y = dataset.y[start : start + batch_size]
+        total = len(X)
+        for start in range(0, total, batch_size):
+            x = X[start : start + batch_size]
+            y_batch = y[start : start + batch_size]
             probabilities = self._softmax(self._forward(model, x))
             loss_sum += float(
-                -np.log(probabilities[np.arange(len(y)), y] + 1e-9).sum()
+                -np.log(probabilities[np.arange(len(y_batch)), y_batch] + 1e-9).sum()
             )
-            correct += int((probabilities.argmax(axis=1) == y).sum())
-        return correct / dataset.samples, loss_sum / dataset.samples
+            correct += int((probabilities.argmax(axis=1) == y_batch).sum())
+        return correct / total, loss_sum / total
 
     # --------------------------------------------------------------- training
     def train(
@@ -576,6 +588,17 @@ class Runtime:
         batch_size = max(1, min(int(batch_size), dataset.samples))
         rng = np.random.default_rng(SEED ^ 0x7EA1)
         lr = float(learning_rate)
+
+        # Honest held-out validation: deterministic 80/20 split. `accuracy`
+        # reports validation accuracy on the 20% holdout, never training data.
+        split_order = rng.permutation(dataset.samples)
+        split_at = max(1, int(dataset.samples * 0.8))
+        if split_at >= dataset.samples:
+            split_at = dataset.samples - 1
+        train_index = split_order[:split_at]
+        val_index = split_order[split_at:]
+        X_train, y_train = dataset.X[train_index], dataset.y[train_index]
+        X_val, y_val = dataset.X[val_index], dataset.y[val_index]
         velocity = [
             np.zeros_like(model.w1),
             np.zeros_like(model.b1),
@@ -598,26 +621,29 @@ class Runtime:
             "train_start",
             epochs=epochs,
             samples=dataset.samples,
+            train_samples=int(len(train_index)),
+            val_samples=int(len(val_index)),
             features=dataset.features,
             classes=dataset.classes,
             batch=batch_size,
             lr=lr,
             optimizer="sgd+momentum",
             heal=clip_norm,
+            validation="held-out 80/20",
         )
 
         training_started = time.perf_counter()
         for epoch in range(epochs):
             epoch_started = time.perf_counter()
-            order = rng.permutation(dataset.samples)
+            order = rng.permutation(len(train_index))
             epoch_loss = 0.0
             seen = 0
             heals_epoch = 0
 
-            for start in range(0, dataset.samples, batch_size):
+            for start in range(0, len(train_index), batch_size):
                 index = order[start : start + batch_size]
-                x = dataset.X[index]
-                y = dataset.y[index]
+                x = X_train[index]
+                y = y_train[index]
                 count = len(index)
 
                 hidden = x @ model.w1
@@ -673,7 +699,7 @@ class Runtime:
                 seen += count
                 steps += 1
 
-            accuracy, validation_loss = self._evaluate(model, dataset)
+            accuracy, validation_loss = self._evaluate(model, X_val, y_val)
             epoch_ms = (time.perf_counter() - epoch_started) * 1000.0
             mean_loss = epoch_loss / seen if seen else float("nan")
 
@@ -688,7 +714,7 @@ class Runtime:
                 lr = max(lr * 0.5, 1e-4)
                 heals += 1
                 heals_epoch += 1
-                accuracy, validation_loss = self._evaluate(model, dataset)
+                accuracy, validation_loss = self._evaluate(model, X_val, y_val)
                 mean_loss = validation_loss
                 self._emit_event(
                     "heal",
@@ -734,6 +760,9 @@ class Runtime:
             "train_done",
             epochs=epochs,
             samples=dataset.samples,
+            train_samples=int(len(train_index)),
+            val_samples=int(len(val_index)),
+            val_accuracy=result.accuracy,
             ms=elapsed_ms,
             accuracy=result.accuracy,
             loss=result.loss,
@@ -743,6 +772,7 @@ class Runtime:
             samples_per_s=result.samples_per_s,
             params=model.params,
             history=history,
+            validation="held-out 80/20",
         )
         return result
 
@@ -798,7 +828,28 @@ class Runtime:
             )
             if magic != MODEL_MAGIC or version != MODEL_VERSION:
                 raise ValueError(f"{target} is not an Aether v{MODEL_VERSION} model file")
+            # P0 hardening: dimension caps, overflow-safe totals, 256 MiB
+            # weight cap, and exact file-size verification before any read.
+            dims = (in_dim, hidden, out_dim)
+            if not all(1 <= d <= 65536 for d in dims):
+                raise ValueError(
+                    f"{target}: dimensions {dims} out of range — each must be 1..65536"
+                )
+            total_floats = in_dim * hidden + hidden + hidden * out_dim + out_dim
+            if total_floats * 4 > 256 * 1024 * 1024:
+                raise ValueError(
+                    f"{target}: weights exceed the 256 MiB cap "
+                    f"({total_floats * 4 / (1024 * 1024):.1f} MiB)"
+                )
             expected = in_dim * hidden + hidden + hidden * out_dim + out_dim
+            expected_bytes = MODEL_HEADER.size + expected * 4
+            actual_bytes = os.path.getsize(target)
+            if actual_bytes != expected_bytes:
+                raise ValueError(
+                    f"{target}: size mismatch — expected {expected_bytes} bytes for "
+                    f"{in_dim}-{hidden}-{out_dim} weights, found {actual_bytes} "
+                    "(truncated or corrupt)"
+                )
             payload = np.fromfile(handle, dtype="<f4", count=expected)
         if payload.size != expected:
             raise ValueError(f"{target} is truncated")
@@ -953,9 +1004,16 @@ class Runtime:
 
     # ------------------------------------------------------------- data.core
     def load_csv(self, path: str, target: str, classes: int | None = None) -> Dataset:
-        """Load a CSV file: numeric feature columns, one target column."""
-        import csv as _csv
+        """Load a CSV file: numeric feature columns, one target column.
 
+        P0 hardening: bounded rows (1,000,000) / columns (4096), RFC-4180
+        quoted fields via the csv module, and explicit line-numbered errors
+        for NaN/infinity or malformed numbers.
+        """
+        import csv as _csv
+        import math
+
+        max_rows, max_cols = 1_000_000, 4096
         source = Path(path)
         if not source.is_absolute():
             source = self.base_dir / source
@@ -969,6 +1027,10 @@ class Runtime:
                 raise ValueError(
                     f"target column '{target}' not in {source} header {header}"
                 )
+            if len(header) > max_cols:
+                raise ValueError(
+                    f"{source}: {len(header)} columns exceeds the {max_cols}-column limit"
+                )
             target_index = header.index(target)
             feature_indices = [i for i in range(len(header)) if i != target_index]
             features = len(feature_indices)
@@ -978,14 +1040,32 @@ class Runtime:
             for record in reader:
                 if not record or all(not cell.strip() for cell in record):
                     continue
-                try:
-                    rows.append(
-                        [float(record[i]) for i in feature_indices]
-                    )
-                except (ValueError, IndexError) as exc:
+                line_no = len(rows) + 2
+                if len(rows) >= max_rows:
                     raise ValueError(
-                        f"{source} line {len(rows) + 2}: numeric features required"
-                    ) from exc
+                        f"{source}: exceeds the {max_rows:,}-row limit at line {line_no}"
+                    )
+                if len(record) != len(header):
+                    raise ValueError(
+                        f"{source} line {line_no}: {len(record)} cells, expected "
+                        f"{len(header)}"
+                    )
+                row_values: list[float] = []
+                for i in feature_indices:
+                    try:
+                        value = float(record[i])
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"{source} line {line_no}: column '{header[i]}' is not a "
+                            f"number (got '{record[i]}')"
+                        ) from exc
+                    if not math.isfinite(value):
+                        raise ValueError(
+                            f"{source} line {line_no}: column '{header[i]}' is "
+                            "NaN/infinity — malformed numeric data"
+                        )
+                    row_values.append(value)
+                rows.append(row_values)
                 labels.append(record[target_index].strip())
 
         label_ids = {label: index for index, label in enumerate(sorted(set(labels)))}
@@ -1072,11 +1152,21 @@ class Runtime:
         key = str(self._memory_file(path))
         if key not in self._memory_cache:
             try:
-                self._memory_cache[key] = _json.loads(
-                    Path(key).read_text(encoding="utf-8-sig")
-                )
-            except (OSError, ValueError):
+                text = Path(key).read_text(encoding="utf-8-sig")
+            except OSError:
                 self._memory_cache[key] = {}
+                return self._memory_cache[key]
+            try:
+                document = _json.loads(text)
+            except ValueError as exc:
+                # Corrupt state must fail loudly, never silently reset.
+                raise ValueError(
+                    f"agent memory {key} is corrupt JSON ({exc}); "
+                    "fix or delete the file to start fresh"
+                ) from exc
+            if not isinstance(document, dict):
+                raise ValueError(f"agent memory {key} must be a JSON object")
+            self._memory_cache[key] = document
         return self._memory_cache[key]
 
     def _memory_write(self, path: str, store: dict) -> None:
@@ -1084,11 +1174,14 @@ class Runtime:
 
         target = self._memory_file(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(
             _json.dumps(store, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
             newline="\n",
         )
+        # Atomic publish: readers never observe a half-written state file.
+        os.replace(tmp, target)
 
     def remember(self, key: str, value: float, path: str) -> None:
         store = self._memory_read(path)

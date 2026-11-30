@@ -30,8 +30,15 @@ All notable changes to Aether. Formats follow [Keep a Changelog](https://keepach
 - **ASan/UBSan CI** — native adversarial and pipeline tests run instrumented on Ubuntu.
 - Hardened AEB1/CSV bounds, atomic memory writes, MCP workspace confinement, and
   held-out 80/20 validation metrics.
+- **Aether Sentinel flagship** — `examples/aether_sentinel/` trains on 400 labeled
+  network flows, persists best validation accuracy, exports ONNX + AEB1, and
+  serves four-class threat predictions from a native C99 `/predict` endpoint.
 
 ### Fixed
+- Standalone `aether.exe bench` now bundles reference sources and skips only the
+  external Python/PyTorch subprocesses; Aether's own frozen backend still runs.
+- Double-clicking the frozen console binary prints help and waits for Enter.
+- Native CSV string labels now use the same alphabetical class IDs as Python.
 - Non-UTF-8 source files now produce a structured `AE0000` diagnostic rather than
   an unhandled `UnicodeDecodeError` (found by the fuzz suite).
 

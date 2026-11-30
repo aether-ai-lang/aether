@@ -1,0 +1,14 @@
+[project]
+name = "aether-sentinel"
+version = "1.0.0"
+aether = "1.0.0"
+entry = "sentinel.ae"
+
+[dependencies]
+
+[permissions]
+# The training task may write only exported artifacts under out/.
+# Network access is enabled solely so ServeSentinel can bind /predict.
+allow_net = true
+allow_fs_write = ["out/"]
+allow_exec = false

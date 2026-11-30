@@ -15,7 +15,7 @@ machine code: training, inference, HTTP servers, LLM calls, persistent memory.
 ![gpu](https://img.shields.io/badge/GPU-CUDA%20%5BExp.%5D%20%3E%20OpenCL%20%5BExp.%5D%20%3E%20C99%20dispatch-blueviolet)
 ![mcp](https://img.shields.io/badge/MCP-server%20%28stdio%20JSON--RPC%29-9cf)
 ![ci](https://img.shields.io/badge/CI-ubuntu%20%7C%20macos%20%7C%20windows-brightgreen)
-![tests](https://img.shields.io/badge/tests-86%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-90%20passing-brightgreen)
 ![fuzz](https://img.shields.io/badge/fuzz-1000%20seeded%20cases-blue)
 
 **[🌐 Landing Page](https://aether-ai-lang.github.io/aether/) ·
@@ -154,6 +154,21 @@ task ServeAI:
     serve model on port(8080) -> route("/predict")
 ```
 
+## 🛰 Flagship: Aether Sentinel
+
+[`examples/aether_sentinel/`](examples/aether_sentinel/) is a complete autonomous
+network anomaly detector: 400 labeled flow records → self-healing training with
+held-out validation → best-model memory → ONNX + AEB1 export → native C99
+`/predict` server. It distinguishes brute force, exfiltration, normal traffic,
+and port scans under a strict `aether.toml` capability sandbox.
+
+```powershell
+cd examples/aether_sentinel
+python ../../aether.py run sentinel.ae --task TrainSentinel --target c
+python ../../aether.py trace sentinel.ae --task TrainSentinel --trace-out out/sentinel.trace.json
+python ../../aether.py run sentinel.ae --task ServeSentinel --target c
+```
+
 ## 🧰 What's inside
 
 | Intent pack | Capabilities |
@@ -184,9 +199,10 @@ compile / run / spec / bench). **Standalone:** `build_standalone.py` → one bin
 python -m unittest discover -s tests -v
 ```
 
-86 tests across both backends, including **1,000 seeded fuzz cases** (500 mutated
-`.ae` inputs, 250 malformed CSVs, 250 corrupt AEB1 headers), audit trace, ONNX,
-LSP, capability-sandbox, HTTP inference, memory persistence, CUDA/OpenCL emission,
+90 tests across both backends, including **1,000 seeded fuzz cases** (500 mutated
+`.ae` inputs, 250 malformed CSVs, 250 corrupt AEB1 headers), Sentinel's live
+four-class native HTTP detection, frozen CLI packaging, audit trace, ONNX, LSP,
+capability-sandbox, HTTP inference, memory persistence, CUDA/OpenCL emission,
 MCP flows, and control-flow semantics. CI runs the suite on Linux, macOS, and
 Windows, with an additional ASan/UBSan gate on Ubuntu.
 

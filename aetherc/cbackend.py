@@ -1188,6 +1188,7 @@ static Dataset ae_load_csv(const char *path, const char *target_col) {
     int *labels = (int *)ae_alloc((size_t)capacity * sizeof(int));
     char label_names[256][64];
     int label_count = 0;
+    int numeric_labels = 0;
     static char line[65536];
 
     while (fgets(line, sizeof(line), handle)) {
@@ -1228,6 +1229,7 @@ static Dataset ae_load_csv(const char *path, const char *target_col) {
         int label;
         if (end != label_text && *end == 0 && isfinite(numeric)) {
             label = (int)numeric;
+            numeric_labels = 1;
         } else {
             label = -1;
             for (int i = 0; i < label_count; i++) {
@@ -1250,6 +1252,23 @@ static Dataset ae_load_csv(const char *path, const char *target_col) {
     if (rows < 1) {
         fprintf(stderr, "aether: %s has no data rows\n", resolved);
         exit(3);
+    }
+    /* Match the Python runtime: string class IDs are alphabetical, not
+     * first-seen. Numeric-label datasets keep their explicit numeric IDs. */
+    if (label_count > 1 && !numeric_labels) {
+        int order[256], remap[256];
+        for (int i = 0; i < label_count; i++) order[i] = i;
+        for (int i = 1; i < label_count; i++) {
+            int current = order[i];
+            int j = i;
+            while (j > 0 && strcmp(label_names[order[j - 1]], label_names[current]) > 0) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = current;
+        }
+        for (int i = 0; i < label_count; i++) remap[order[i]] = i;
+        for (long long i = 0; i < rows; i++) labels[i] = remap[labels[i]];
     }
     int classes = 2;
     for (long long i = 0; i < rows; i++) {

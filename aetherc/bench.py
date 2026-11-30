@@ -214,14 +214,15 @@ def _task_env(threads: int) -> dict[str, str]:
 def run_aether_python(path: Path, task: str, threads: int, repeat: int) -> list[dict]:
     env = _task_env(threads)
     runs: list[dict] = []
+    resolved = str(Path(path).resolve())
     for _ in range(repeat):
         proc = subprocess.run(
             entry_command(
-                "run", str(path), "--task", task, "--target", "python", "--json"
+                "run", resolved, "--task", task, "--target", "python", "--json"
             ),
             capture_output=True,
             text=True,
-            cwd=str(ROOT),
+            cwd=os.getcwd(),
             env=env,
             timeout=900,
             **_CHILD_FLAGS,
@@ -469,7 +470,16 @@ def run_bench(args) -> int:
             )
 
     # ---- hand-written references --------------------------------------------
-    skip_refs = bool(os.environ.get("AETHER_BENCH_SKIP_REFERENCES"))
+    # A frozen executable cannot launch a second, system-Python interpreter for
+    # these scripts. Its own Python/NumPy backend above still runs normally via
+    # entry_command(); only the external reference subprocesses are skipped.
+    frozen = bool(getattr(sys, "frozen", False))
+    skip_refs = frozen or bool(os.environ.get("AETHER_BENCH_SKIP_REFERENCES"))
+    skip_reason = (
+        "skipped (external references unavailable in standalone binary)"
+        if frozen
+        else "skipped (AETHER_BENCH_SKIP_REFERENCES)"
+    )
     numpy_tokens, numpy_lines = _python_metrics(ROOT / "benchmarks" / "reference_numpy.py")
     if skip_refs:
         rows.append(
@@ -477,7 +487,7 @@ def run_bench(args) -> int:
                 name="python/numpy (hand-written)",
                 tokens=numpy_tokens,
                 lines=numpy_lines,
-                note="skipped (AETHER_BENCH_SKIP_REFERENCES)",
+                note=skip_reason,
             )
         )
         baseline = rows[-1]
@@ -633,6 +643,8 @@ def _print_table(
             f"{saved:.0f}% fewer tokens; {aether_lines} lines of .ae vs "
             f"{baseline_row.lines} lines of Python"
         )
-    if not torch_available:
+    if getattr(sys, "frozen", False):
+        print("  external Python/PyTorch execution skipped (standalone binary)")
+    elif not torch_available:
         print("  pytorch row skipped (torch not installed; set AETHER_TORCH_PATH to enable)")
     print()

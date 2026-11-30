@@ -1,0 +1,21 @@
+use ai.core
+use data.core
+use agent.core
+use web.core
+
+task TrainSentinel:
+    dataset = load_csv("traffic_sample.csv", target: "label") -> auto_hardware
+    model = classifier(in: 5, classes: 4, hidden: 16) -> optimize(speed: max)
+    let best = recall("sentinel_best_acc", default: 0.0)
+    train model on dataset(epochs: 200) -> self_heal
+    if accuracy > best:
+        remember("sentinel_best_acc", accuracy)
+        export model -> "out/sentinel.onnx"
+        export model -> "out/sentinel.ae.bin"
+    else:
+        log "kept previous best model"
+    log accuracy
+
+task ServeSentinel:
+    model = load_model("out/sentinel.ae.bin") -> auto_hardware
+    serve model on port(8080) -> route("/predict")

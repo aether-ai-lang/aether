@@ -47,6 +47,10 @@ def main() -> int:
         # Bundle the language spec so `aether mcp` works from the binary.
         "--add-data",
         f"{ROOT / 'AETHER_SPEC.md'}{SEP}.",
+        # Reference workloads are data files in frozen mode; external Python
+        # subprocesses are skipped, but their source metrics remain available.
+        "--add-data",
+        f"{ROOT / 'benchmarks'}{SEP}benchmarks",
         # The examples make the binary useful out of the box.
         "--add-data",
         f"{ROOT / 'hello_aether.ae'}{SEP}.",
